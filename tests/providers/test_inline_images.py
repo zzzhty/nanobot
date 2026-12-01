@@ -11,12 +11,12 @@ from aiohttp import web
 from PIL import Image
 
 from nanobot.providers import images as image_prep
-from nanobot.providers.images import prepare_inline_images
 from nanobot.providers.anthropic_provider import AnthropicProvider
 from nanobot.providers.azure_openai_provider import AzureOpenAIProvider
 from nanobot.providers.base import ProviderCallContext
 from nanobot.providers.bedrock_provider import BedrockProvider
 from nanobot.providers.github_copilot_provider import GitHubCopilotProvider
+from nanobot.providers.images import prepare_inline_images
 from nanobot.providers.openai_compat_provider import OpenAICompatProvider
 from nanobot.providers.registry import ModelAPICapabilities, find_by_name
 from nanobot.providers.xai_grok_provider import XAIGrokProvider
