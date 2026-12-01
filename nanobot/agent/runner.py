@@ -528,6 +528,7 @@ class AgentRunner:
             await self.context_governor.accept_request(
                 request_state, messages_for_model,
                 raw_boundary=request_message_count,
+                retire_tool_images=response.finish_reason != "error",
             )
             context.response = response
             context.tool_calls = list(response.tool_calls)

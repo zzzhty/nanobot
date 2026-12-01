@@ -143,7 +143,9 @@ def _prepare_copies(body: dict[str, Any], total_bytes: int, budget: int) -> dict
             for image in copies:
                 if sent_bytes <= budget:
                     break
-                sent_bytes += _replace_with_placeholder(image) - len(image.target.url)
+                sent_bytes -= len(image.target.url)
+                _replace_with_placeholder(image.target)
+                image.sent_bytes = 0
         logger.info(
             "Inline images prepared: count={} encoded_bytes_before={} "
             "encoded_bytes_after={} budget={} budget_met={} images={}",
@@ -160,9 +162,10 @@ def _prepare_copies(body: dict[str, Any], total_bytes: int, budget: int) -> dict
             image.source.close()
 
 
-def _replace_with_placeholder(image: _ImageCopy) -> int:
-    """Replace one inline image with its path label and return the new length."""
-    block = image.target.block
+def _replace_with_placeholder(image: _InlineImage) -> None:
+    """Replace an oversized image using the owning protocol's text format."""
+    block = image.block
+    text_type = "input_text" if block.get("type") == "input_image" else "text"
     path = ""
     meta = block.get("_meta")
     if isinstance(meta, dict):
@@ -171,7 +174,5 @@ def _replace_with_placeholder(image: _ImageCopy) -> int:
             path = raw_path
     text = image_placeholder_text(path or None, empty="[image omitted: transport budget]")
     block.clear()
-    block["type"] = "text"
+    block["type"] = text_type
     block["text"] = text
-    image.sent_bytes = 0
-    return len(text)

@@ -303,3 +303,22 @@ async def test_over_budget_images_become_path_placeholders(monkeypatch):
     encoded = json.dumps(prepared)
     assert encoded.count("data:image/") == 1
     assert len(encoded) < 20_000
+
+
+
+@pytest.mark.parametrize("tool_output", [False, True])
+async def test_responses_over_budget_image_becomes_input_text(monkeypatch, tool_output):
+    monkeypatch.setattr(image_prep, "INLINE_IMAGE_BYTE_BUDGET", 100)
+    image = {"type": "input_image", "image_url": _png(400, 400, (1, 2, 3, 255))}
+    path = {"type": "input_text", "text": "(Image file: /archive/original.png)"}
+    blocks = [image, path] if tool_output else [image]
+    item = (
+        {"type": "function_call_output", "call_id": "call_1", "output": blocks}
+        if tool_output else {"role": "user", "content": blocks}
+    )
+    prepared = await prepare_inline_images({"input": [item]})
+    result = prepared["input"][0]["output" if tool_output else "content"]
+    assert result[0] == {"type": "input_text", "text": "[image omitted: transport budget]"}
+    if tool_output:
+        assert result[1] == path
+    assert blocks[0]["type"] == "input_image"

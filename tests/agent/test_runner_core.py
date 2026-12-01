@@ -273,6 +273,59 @@ async def test_runner_preserves_reasoning_fields_and_tool_results():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("image_count", [1, 2])
+async def test_runner_sends_each_new_tool_image_batch_once_then_keeps_paths(image_count):
+    from nanobot.agent.runner import AgentRunner
+    from nanobot.utils.helpers import build_image_content_blocks
+
+    provider = MagicMock(spec=LLMProvider)
+    tools = MagicMock()
+    tools.get_definitions.return_value = []
+    requests: list[list[dict]] = []
+    stored_images = tuple(f"/archive/{index}.png" for index in range(image_count))
+
+    async def execute(name, arguments, **kwargs):
+        if name != "read_file":
+            return "text-only result"
+        path = arguments["path"]
+        return build_image_content_blocks(b"original", "image/png", path, f"(Image file: {path})")
+
+    async def chat_stream_with_retry(*, messages, **kwargs):
+        requests.append(messages)
+        if len(requests) == 1:
+            return LLMResponse(content=None, tool_calls=[
+                ToolCallRequest(id=f"image_{index}", name="read_file", arguments={"path": path})
+                for index, path in enumerate(stored_images)
+            ])
+        if len(requests) == 2:
+            return LLMResponse(content=None, tool_calls=[
+                ToolCallRequest(id="text", name="list_dir", arguments={"path": "."}),
+            ])
+        return LLMResponse(content="done")
+
+    tools.execute = execute
+    provider.chat_stream_with_retry = chat_stream_with_retry
+    result = await AgentRunner().run(make_run_spec(
+        provider,
+        initial_messages=[{"role": "user", "content": "Compare the archived images."}],
+        tools=tools,
+        model="test-model",
+        max_iterations=3,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+    ))
+
+    assert result.final_content == "done"
+    fresh = [message["content"] for message in requests[1] if message["role"] == "tool"]
+    assert len(fresh) == image_count
+    assert [blocks[0]["type"] for blocks in fresh] == ["image_url"] * image_count
+    later = [message["content"] for message in requests[2] if message["role"] == "tool"]
+    assert later[image_count] == "text-only result"
+    assert [blocks[0] for blocks in later[:image_count]] == [
+        {"type": "text", "text": f"[image: {path}]"} for path in stored_images
+    ]
+
+
+@pytest.mark.asyncio
 async def test_runner_replays_provider_state_without_chat_projection_duplicates():
     from nanobot.agent.runner import AgentRunner
 
