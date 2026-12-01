@@ -37,3 +37,40 @@ def test_drop_orphan_tool_results_drops_duplicate_tool_result() -> None:
     tool_results = [m for m in result if m.get("role") == "tool"]
     assert len(tool_results) == 1
     assert tool_results[0]["content"] == "first"
+
+
+def _image_tool(call_id: str, path: str) -> dict:
+    return {
+        "role": "tool",
+        "tool_call_id": call_id,
+        "name": "read_file",
+        "content": [
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,AAAA"},
+                "_meta": {"path": path},
+            },
+            {"type": "text", "text": f"(Image file: {path})"},
+        ],
+    }
+
+
+def test_prior_tool_images_keep_only_the_newest_inline() -> None:
+    older = _image_tool("call_1", "/plans/old.png")
+    newest = _image_tool("call_2", "/plans/new.png")
+    user_image = {
+        "role": "user",
+        "content": [{
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,BBBB"},
+        }],
+    }
+    messages = [user_image, _assistant_tool_call("call_1"), older, _assistant_tool_call("call_2"), newest]
+
+    result = ContextGovernor.redact_prior_tool_images(messages)
+
+    assert result[0] is user_image
+    assert result[2]["content"][0] == {"type": "text", "text": "[image: /plans/old.png]"}
+    assert result[2]["content"][1]["text"] == "(Image file: /plans/old.png)"
+    assert result[4]["content"][0]["type"] == "image_url"
+    assert older["content"][0]["type"] == "image_url"

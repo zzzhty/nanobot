@@ -47,6 +47,7 @@ from nanobot.session.summary import (
 from nanobot.utils.cancellation import shield_and_drain
 from nanobot.utils.helpers import (
     estimate_prompt_tokens_chain,
+    image_placeholder_text,
     maybe_persist_tool_result,
     truncate_text,
 )
@@ -434,7 +435,34 @@ class ContextGovernor:
         updated = self.strip_malformed_tool_calls(updated)
         updated = self.drop_orphan_tool_results(updated)
         updated = self.backfill_missing_tool_results(updated)
+        updated = self.redact_prior_tool_images(updated)
         return self.apply_tool_result_budget(config, updated)
+
+    @staticmethod
+    def redact_prior_tool_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep only the newest tool image inline; earlier reads stay as paths.
+
+        A tool image is shown on the request that first receives it. Later
+        requests in the same turn must not resend or recompress those bytes.
+        User-attached images are left alone.
+        """
+        latest = -1
+        for index, message in enumerate(messages):
+            if message.get("role") == "tool" and _message_has_inline_image(message):
+                latest = index
+        if latest <= 0:
+            return messages
+        updated: list[dict[str, Any]] | None = None
+        for index, message in enumerate(messages):
+            if index < latest and message.get("role") == "tool" and _message_has_inline_image(message):
+                if updated is None:
+                    updated = list(messages[:index])
+                replaced = dict(message)
+                replaced["content"] = _tool_image_placeholders(message.get("content"))
+                updated.append(replaced)
+            elif updated is not None:
+                updated.append(message)
+        return messages if updated is None else updated
 
     def ensure_request_fits(
         self,
@@ -875,7 +903,8 @@ class ContextGovernor:
                     if block["type"] == "text" and not isinstance(block.get("text"), str):
                         return result
                     blocks.append(block)
-                # Image redaction must not change how neighboring text is normalized.
+                # The current tool result keeps its image so the model can see it
+                # once. Older reads are replaced before the next request.
                 return [
                     {**block, "text": persist_text(block["text"], f"{tool_call_id}_text_{index}")}
                     if block["type"] == "text" else block
@@ -1079,3 +1108,42 @@ class ContextGovernor:
                     updated = [dict(m) for m in messages]
                 updated[idx]["content"] = normalized
         return updated
+
+
+def _message_has_inline_image(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(_is_inline_image_block(block) for block in cast(list[object], content))
+
+
+def _is_inline_image_block(block: object) -> bool:
+    if not isinstance(block, dict):
+        return False
+    data = cast(dict[str, Any], block)
+    image_url = data.get("image_url")
+    url = image_url.get("url") if isinstance(image_url, dict) else None
+    return (
+        data.get("type") == "image_url"
+        and isinstance(url, str)
+        and url.startswith("data:image/")
+    )
+
+
+def _tool_image_placeholders(content: object) -> list[object]:
+    blocks = cast(list[object], content) if isinstance(content, list) else []
+    replaced: list[object] = []
+    for block in blocks:
+        if not _is_inline_image_block(block):
+            replaced.append(block)
+            continue
+        data = cast(dict[str, Any], block)
+        meta = data.get("_meta")
+        path = meta.get("path") if isinstance(meta, dict) else None
+        reference = {
+            "type": "text",
+            "text": image_placeholder_text(path if isinstance(path, str) and path else None),
+        }
+        if not replaced or replaced[-1] != reference:
+            replaced.append(reference)
+    return replaced or [{"type": "text", "text": "[image]"}]

@@ -10,6 +10,8 @@ import pytest
 from aiohttp import web
 from PIL import Image
 
+from nanobot.providers import images as image_prep
+from nanobot.providers.images import prepare_inline_images
 from nanobot.providers.anthropic_provider import AnthropicProvider
 from nanobot.providers.azure_openai_provider import AzureOpenAIProvider
 from nanobot.providers.base import ProviderCallContext
@@ -276,3 +278,28 @@ async def test_model_metadata_does_not_override_preset_image_policy(image_peer, 
         assert "Read these images." in json.dumps(requests[0][1])
     finally:
         await provider.aclose()
+
+
+def _png(width: int, height: int, color: tuple[int, int, int, int]) -> str:
+    raw = io.BytesIO()
+    Image.new("RGBA", (width, height), color).save(raw, "PNG", compress_level=0)
+    return f"data:image/png;base64,{base64.b64encode(raw.getvalue()).decode()}"
+
+
+async def test_over_budget_images_become_path_placeholders(monkeypatch):
+    monkeypatch.setattr(image_prep, "INLINE_IMAGE_BYTE_BUDGET", 8_000)
+    body = {"messages": [{"role": "tool", "content": [
+        {"type": "image_url", "image_url": {"url": _png(400, 400, (1, 2, 3, 255))},
+         "_meta": {"path": "/plans/big.png"}},
+        {"type": "text", "text": "(Image file: /plans/big.png)"},
+        {"type": "image_url", "image_url": {"url": _png(48, 48, (9, 9, 9, 255))},
+         "_meta": {"path": "/plans/small.png"}},
+    ]}]}
+    prepared = await prepare_inline_images(body)
+    content = prepared["messages"][0]["content"]
+    assert content[0] == {"type": "text", "text": "[image: /plans/big.png]"}
+    assert content[1]["text"] == "(Image file: /plans/big.png)"
+    assert content[2]["type"] == "image_url"
+    encoded = json.dumps(prepared)
+    assert encoded.count("data:image/") == 1
+    assert len(encoded) < 20_000
