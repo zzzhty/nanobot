@@ -55,9 +55,9 @@ def _image_tool(call_id: str, path: str) -> dict:
     }
 
 
-def test_prior_tool_images_keep_only_the_newest_inline() -> None:
-    older = _image_tool("call_1", "/plans/old.png")
-    newest = _image_tool("call_2", "/plans/new.png")
+def test_accepted_tool_images_become_paths_without_mutating_input() -> None:
+    first = _image_tool("call_1", "/plans/first.png")
+    second = _image_tool("call_2", "/plans/second.png")
     user_image = {
         "role": "user",
         "content": [{
@@ -65,12 +65,12 @@ def test_prior_tool_images_keep_only_the_newest_inline() -> None:
             "image_url": {"url": "data:image/png;base64,BBBB"},
         }],
     }
-    messages = [user_image, _assistant_tool_call("call_1"), older, _assistant_tool_call("call_2"), newest]
+    messages = [user_image, _assistant_tool_call("call_1"), first, _assistant_tool_call("call_2"), second]
 
-    result = ContextGovernor.redact_prior_tool_images(messages)
+    result = ContextGovernor._accepted_history(messages, retire_tool_images=True)
 
-    assert result[0] is user_image
-    assert result[2]["content"][0] == {"type": "text", "text": "[image: /plans/old.png]"}
-    assert result[2]["content"][1]["text"] == "(Image file: /plans/old.png)"
-    assert result[4]["content"][0]["type"] == "image_url"
-    assert older["content"][0]["type"] == "image_url"
+    assert result[0] == user_image
+    assert result[2]["content"][0] == {"type": "text", "text": "[image: /plans/first.png]"}
+    assert result[2]["content"][1]["text"] == "(Image file: /plans/first.png)"
+    assert result[4]["content"][0] == {"type": "text", "text": "[image: /plans/second.png]"}
+    assert first["content"][0]["type"] == second["content"][0]["type"] == "image_url"

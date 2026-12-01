@@ -304,10 +304,12 @@ class ContextGovernor:
 
     async def accept_request(
         self, state: ModelRequestState, model_messages: list[dict[str, Any]],
-        *, raw_boundary: int,
+        *, raw_boundary: int, retire_tool_images: bool,
     ) -> None:
         """Advance accepted history on the loop after copying its payload."""
-        accepted = await self.prepare_in_background(deepcopy, model_messages)
+        accepted = await self.prepare_in_background(
+            self._accepted_history, model_messages, retire_tool_images=retire_tool_images,
+        )
         state.compaction.accepted_messages = accepted
         state.compaction.raw_accepted_boundary = raw_boundary
 
@@ -435,34 +437,22 @@ class ContextGovernor:
         updated = self.strip_malformed_tool_calls(updated)
         updated = self.drop_orphan_tool_results(updated)
         updated = self.backfill_missing_tool_results(updated)
-        updated = self.redact_prior_tool_images(updated)
         return self.apply_tool_result_budget(config, updated)
 
     @staticmethod
-    def redact_prior_tool_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Keep only the newest tool image inline; earlier reads stay as paths.
-
-        A tool image is shown on the request that first receives it. Later
-        requests in the same turn must not resend or recompress those bytes.
-        User-attached images are left alone.
-        """
-        latest = -1
-        for index, message in enumerate(messages):
+    def _accepted_history(
+        messages: list[dict[str, Any]], *, retire_tool_images: bool,
+    ) -> list[dict[str, Any]]:
+        """Keep accepted tool images as paths; unsent tool batches stay intact."""
+        if not retire_tool_images:
+            return deepcopy(messages)
+        accepted: list[dict[str, Any]] = []
+        for message in messages:
             if message.get("role") == "tool" and _message_has_inline_image(message):
-                latest = index
-        if latest <= 0:
-            return messages
-        updated: list[dict[str, Any]] | None = None
-        for index, message in enumerate(messages):
-            if index < latest and message.get("role") == "tool" and _message_has_inline_image(message):
-                if updated is None:
-                    updated = list(messages[:index])
-                replaced = dict(message)
-                replaced["content"] = _tool_image_placeholders(message.get("content"))
-                updated.append(replaced)
-            elif updated is not None:
-                updated.append(message)
-        return messages if updated is None else updated
+                accepted.append({**message, "content": _tool_image_placeholders(message["content"])})
+            else:
+                accepted.append(message)
+        return deepcopy(accepted)
 
     def ensure_request_fits(
         self,
@@ -903,8 +893,6 @@ class ContextGovernor:
                     if block["type"] == "text" and not isinstance(block.get("text"), str):
                         return result
                     blocks.append(block)
-                # The current tool result keeps its image so the model can see it
-                # once. Older reads are replaced before the next request.
                 return [
                     {**block, "text": persist_text(block["text"], f"{tool_call_id}_text_{index}")}
                     if block["type"] == "text" else block
@@ -1122,7 +1110,9 @@ def _is_inline_image_block(block: object) -> bool:
         return False
     data = cast(dict[str, Any], block)
     image_url = data.get("image_url")
-    url = image_url.get("url") if isinstance(image_url, dict) else None
+    if not isinstance(image_url, dict):
+        return False
+    url = cast(dict[str, object], image_url).get("url")
     return (
         data.get("type") == "image_url"
         and isinstance(url, str)
@@ -1139,7 +1129,7 @@ def _tool_image_placeholders(content: object) -> list[object]:
             continue
         data = cast(dict[str, Any], block)
         meta = data.get("_meta")
-        path = meta.get("path") if isinstance(meta, dict) else None
+        path = cast(dict[str, object], meta).get("path") if isinstance(meta, dict) else None
         reference = {
             "type": "text",
             "text": image_placeholder_text(path if isinstance(path, str) and path else None),
