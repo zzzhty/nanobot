@@ -1,11 +1,22 @@
 import "./apps-settings.css";
+import { LoadingRing } from "@/components/ui/loading-ring";
 
 import {
-  ImportIcon,
-  UpdateIcon,
-  McpIcon,
   AppActionsIcon,
-} from "@/components/icons/product-icons";
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clipboard,
+  ExternalLink,
+  ImportIcon,
+  McpIcon,
+  PauseCircle,
+  PlayCircle,
+  Plus,
+  Trash2,
+  TriangleAlert,
+  UpdateIcon,
+} from "@/icons";
 import {
   forwardRef,
   useEffect,
@@ -18,19 +29,6 @@ import {
   type ReactNode,
   type SetStateAction,
 } from "react";
-import {
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Clipboard,
-  ExternalLink,
-  Loader2,
-  PauseCircle,
-  PlayCircle,
-  Plus,
-  TriangleAlert,
-  Trash2,
-} from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { CatalogSkeleton } from "@/components/settings/shared/CatalogSkeleton";
@@ -57,7 +55,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Textarea } from "@/components/ui/textarea";
-import { useToast } from "@/components/ui/toast";
+import { LocalToastViewport, ToastProvider, useToast } from "@/components/ui/toast";
 import { SettingsTextEditor } from "@/components/settings/shared/SettingsTextEditor";
 import { useLogoFallback } from "@/hooks/useLogoFallback";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -123,7 +121,7 @@ export function AppsCatalogPage(props: Omit<ComponentProps<typeof AppsCatalogSet
     }
   }, [selection, hasReady, props.cliApps, props.mcpPresets]);
 
-  return <AppsCatalogSettings {...props} filter={filter} onFilterChange={setSelection} showSearch={false} />;
+  return <ToastProvider scopeKey="apps"><AppsCatalogSettings {...props} filter={filter} onFilterChange={setSelection} showSearch={false} /></ToastProvider>;
 }
 
 export function AppsCatalogSettings({
@@ -223,6 +221,7 @@ export function AppsCatalogSettings({
 }) {
   const { t } = useTranslation();
   const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
+  const [managedName, setManagedName] = useState<string | null>(null);
   const kindOptions = [
     { value: "all", label: t("settings.apps.allTypes") },
     { value: "cli", label: tx("settings.apps.filterCli", "CLI Apps") },
@@ -250,7 +249,8 @@ export function AppsCatalogSettings({
         : item.kind === "mcp" && item.preset.source !== "agent-plugin");
     return matchesKind && (!normalizedQuery || appsSearchText(item).includes(normalizedQuery));
   });
-  const items = (filter.status === "ready" ? matches.filter(appsReady) : matches).sort((left, right) => {
+  // A reconnect temporarily makes the row unready. Keep its open dialog mounted.
+  const items = (filter.status === "ready" ? matches.filter(item => appsReady(item) || (item.kind === "mcp" && item.preset.name === managedName)) : matches).sort((left, right) => {
     const rank = Number(!appsReady(left)) - Number(!appsReady(right));
     return rank || appsTitle(left).localeCompare(appsTitle(right));
   });
@@ -269,11 +269,14 @@ export function AppsCatalogSettings({
         : filter.kind === "mcp"
           ? tx("settings.apps.emptyIntegrations", "No MCP tools available")
           : tx("settings.apps.emptyApps", "No tools available");
-  const statusMessage =
-    cliError ||
-    mcpError ||
-    (!focusedApp ? cliMessage || mcpMessage : null);
-  const statusIsError = Boolean(cliError || mcpError);
+  const statusMessage = !focusedApp ? cliMessage || mcpMessage : null;
+  const showToast = useToast();
+  const error = mcpError || cliError;
+  useEffect(() => {
+    if (!error || !showToast) return;
+    showToast({ tone: "error", message: error, dedupeKey: "settings:apps:error" });
+    onDismissStatus();
+  }, [error, onDismissStatus, showToast]);
   const oauthStatusAnnouncement = mcpOAuthFlow
     ? mcpOAuthStatusText(
       mcpOAuthFlow.status,
@@ -296,12 +299,13 @@ export function AppsCatalogSettings({
             onChange={(ready) => onFilterChange({ ...filter, status: ready ? "ready" : "all" })} />
         </CatalogControls>
       </CatalogToolbar>
+      <LocalToastViewport surface="catalog" />
       <div role="status" className="sr-only">{oauthStatusAnnouncement}</div>
 
       {statusMessage ? (
         <DismissibleStatusMessage
           message={statusMessage}
-          isError={statusIsError}
+          isError={false}
           onDismiss={onDismissStatus}
         />
       ) : null}
@@ -349,6 +353,8 @@ export function AppsCatalogSettings({
                 <McpAppsCatalogRow
                   key={item.id}
                   preset={item.preset}
+                  managementOpen={managedName === item.preset.name}
+                  onManage={setManagedName}
                   openConnection={setupName === item.preset.name}
                   onConnectionOpened={onSetupOpened}
                   onConfigureProxy={onConfigureProxy}
@@ -373,11 +379,10 @@ export function AppsCatalogSettings({
               ),
             )}
           </div>
-        ) : null}
-        {loading ? (
+        ) : loading ? (
           <CatalogSkeleton label={tx("settings.apps.loading", "Loading apps…")} layout="apps"
             appActionLabel={filter.kind === "cli" ? undefined : tx("settings.mcp.manage", "Manage")} />
-        ) : !items.length && !statusIsError ? (
+        ) : mcpPresets && (filter.kind === "mcp" || cliApps) ? (
           <div className="px-3 py-12 text-center text-sm text-muted-foreground">
             <p>{emptyTitle}</p>
             {hiddenByReadyFilter ? null : normalizedQuery ? (
@@ -535,6 +540,8 @@ function CliAppsCatalogRow({
 }
 
 function McpAppsCatalogRow({
+  managementOpen,
+  onManage,
   openConnection = false,
   onConnectionOpened,
   onConfigureProxy,
@@ -557,6 +564,8 @@ function McpAppsCatalogRow({
   onOAuthComplete,
   onToolsChange,
 }: {
+  managementOpen: boolean;
+  onManage: (name: string | null) => void;
   openConnection?: boolean;
   onConnectionOpened?: () => void;
   onConfigureProxy?: () => void;
@@ -581,15 +590,15 @@ function McpAppsCatalogRow({
 }) {
   const { t } = useTranslation();
   const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
-  const [managementOpen, setManagementOpen] = useState(false);
+  const setManagementOpen = (open: boolean) => onManage(open ? preset.name : null);
   const [managementTab, setManagementTab] = useState<McpManagementTab>("overview");
   const connectionStatusId = useId();
   useEffect(() => {
     if (!openConnection) return;
     setManagementTab("connection");
-    setManagementOpen(true);
+    onManage(preset.name);
     onConnectionOpened?.();
-  }, [openConnection, onConnectionOpened]);
+  }, [openConnection, onConnectionOpened, onManage, preset.name]);
   const enableBusy = actionKey === `enable:${preset.name}`;
   const disableBusy = actionKey === `disable:${preset.name}`;
   const removeBusy = actionKey === `remove:${preset.name}`;
@@ -608,17 +617,16 @@ function McpAppsCatalogRow({
   const needsSetupInput = missingFields.length > 0;
   const configuredInstalled = preset.installed && preset.configured;
   const readyInstalled = preset.enabled ?? configuredInstalled;
-  const runtimeConnected = !toggleable && preset.runtime_status === "connected";
-  const runtimeConnecting = !toggleable && preset.runtime_status === "connecting";
-  const runtimeFailed = !toggleable && preset.installed && preset.runtime_status === "failed";
+  const runtime = toggleable ? undefined : mcpConnectionStatus(preset);
+  const runtimeConnecting = runtime === "connecting";
+  const runtimeFailed = preset.installed && runtime === "failed";
   const connecting = Boolean(oauthFlow) || (runtimeConnecting && configuredInstalled);
   const statusLabel = toggleable
     ? preset.enabled ? tx("settings.values.enabled", "Enabled") : tx("settings.values.disabled", "Disabled")
-    : runtimeConnected
+    : runtime === "connected"
       ? tx("connection.open", "Connected")
       : mcpPresetStatusLabel(preset.status, tx);
-  const failureLabel = tx("settings.mcp.connectionFailed", "Connection failed.");
-  const failureStatusLabel = failureLabel.replace(/[.!。！]+$/u, "");
+  const failureLabel = t("settings.mcp.connectionFailed");
   const description = tx(
     `settings.mcp.presetDescriptions.${preset.name}`,
     preset.description || preset.note || preset.name,
@@ -677,12 +685,12 @@ function McpAppsCatalogRow({
             )}
           >
             {connecting ? (
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden />
+              <LoadingRing className="h-3.5 w-3.5 shrink-0" />
             ) : runtimeFailed ? (
               <TriangleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
             ) : null}
             <span className="truncate">
-              {connecting ? tx("settings.mcp.connectingLabel", "Connecting…") : runtimeFailed ? failureLabel : detail}
+              {connecting ? t("settings.mcp.connectingLabel") : runtimeFailed ? failureLabel : detail}
             </span>
             {!connecting && !runtimeFailed && agentPlugin && description && preset.requires ? (
               <span className="min-w-0 truncate">{preset.requires}</span>
@@ -698,7 +706,7 @@ function McpAppsCatalogRow({
               tone="danger"
               onClick={onOAuthCancel}
             />
-          ) : runtimeConnecting && configuredInstalled ? (
+          ) : runtimeConnecting && configuredInstalled && preset.proxy_apply_status !== "applying" ? (
             <AppsActionButton
               ariaLabel={tx("settings.mcp.remove", "Remove")}
               busy={removeBusy}
@@ -753,7 +761,7 @@ function McpAppsCatalogRow({
                 visibleLabel={tx("settings.mcp.manage", "Manage")}
                 busy={testBusy || toolsBusy || removeBusy || reconnectBusy || proxyBusy}
                 disabled={busy}
-                tone={runtimeConnected ? "installed" : "default"}
+                tone={runtime === "connected" ? "installed" : "default"}
                 onClick={() => openManagement("overview")}
               >
                 <AppActionsIcon className="h-4 w-4" aria-hidden />
@@ -880,7 +888,7 @@ function McpAppsCatalogRow({
               className="h-9 w-full rounded-full px-3 text-[12px] font-semibold sm:w-auto"
             >
               {oauthCompleting ? (
-                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
+                <LoadingRing className="mr-1.5 h-3.5 w-3.5" />
               ) : null}
               {t("settings.oauth.finishSignIn")}
             </Button>
@@ -927,8 +935,8 @@ function McpAppsCatalogRow({
           preset={preset}
           values={values}
           actionKey={actionKey}
-          statusLabel={runtimeFailed ? failureStatusLabel : statusLabel}
-          statusTone={runtimeFailed ? "warning" : configuredInstalled ? "success" : "neutral"}
+          statusLabel={runtimeConnecting ? t("settings.mcp.connectingLabel") : runtimeFailed ? failureLabel : statusLabel}
+          statusTone={runtimeConnecting ? "neutral" : runtimeFailed ? "warning" : configuredInstalled ? "success" : "neutral"}
           tab={managementTab}
           icon={<McpPresetLogo preset={preset} showBrandLogos={showBrandLogos} compact />}
           onTabChange={setManagementTab}
@@ -995,7 +1003,7 @@ const AppsActionButton = forwardRef<HTMLButtonElement, AppsActionButtonProps>(
           className,
         )}
       >
-        {busy ? <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden /> : children}
+        {busy ? <LoadingRing className="h-4 w-4" /> : children}
         {visibleLabel ? <span>{visibleLabel}</span> : null}
       </Button>
     );
@@ -1006,9 +1014,15 @@ function appsTitle(item: AppsCatalogItem): string {
   return item.kind === "cli" ? item.app.display_name : item.preset.display_name;
 }
 
+function mcpConnectionStatus(preset: McpPresetInfo) {
+  if (preset.proxy_apply_status === "applying") return "connecting";
+  if (preset.proxy_apply_status === "failed") return "failed";
+  return preset.runtime_status;
+}
+
 function mcpPresetReady(preset: McpPresetInfo): boolean {
   if (preset.enabled !== undefined) return preset.enabled;
-  return preset.installed && preset.configured && preset.runtime_status === "connected";
+  return preset.installed && preset.configured && mcpConnectionStatus(preset) === "connected";
 }
 
 function appsReady(item: AppsCatalogItem): boolean {
@@ -1315,7 +1329,7 @@ function McpCustomServerPanel({
               disabled={!canSave || customBusy}
               className="h-9 w-full rounded-full px-4 text-[12.5px] font-semibold sm:w-auto"
             >
-              {customBusy ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden /> : <Check className="mr-1.5 h-3.5 w-3.5" aria-hidden />}
+              {customBusy ? <LoadingRing className="mr-1.5 h-3.5 w-3.5" /> : <Check className="mr-1.5 h-3.5 w-3.5" aria-hidden />}
               {tx("settings.mcp.saveCustom", "Save MCP server")}
             </Button>
           </div>
@@ -1341,7 +1355,7 @@ function McpCustomServerPanel({
               disabled={!configImport.trim() || importBusy}
               className="h-9 shrink-0 rounded-full px-4 text-[12.5px] font-semibold"
             >
-              {importBusy ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden /> : <ImportIcon className="mr-1.5 h-3.5 w-3.5" aria-hidden />}
+              {importBusy ? <LoadingRing className="mr-1.5 h-3.5 w-3.5" /> : <ImportIcon className="mr-1.5 h-3.5 w-3.5" aria-hidden />}
               {tx("settings.mcp.importConfig", "Import")}
             </Button>
           </div>
@@ -1377,7 +1391,7 @@ function mcpOAuthStatusText(
     case "connected":
       return tx("settings.mcp.connected", "Connected.");
     case "failed":
-      return tx("settings.mcp.connectionFailed", "Connection failed.");
+      return tx("settings.mcp.connectionFailed", "Connection failed");
     case "cancelled":
       return tx("settings.mcp.connectionCancelled", "Connection cancelled.");
   }

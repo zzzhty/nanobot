@@ -63,6 +63,7 @@ dependencies = [
     "filelock>=3.25.2",
     "watchfiles>=1.1.1,<2.0.0",
     "packaging>=24.0",
+    "platformdirs>=4.3,<5",
     "tzdata>=2025.2",
     "tzlocal>=5.3.1,<6.0.0",
     "defusedxml>=0.7.1,<1.0.0",
@@ -129,7 +130,7 @@ nanobot = "nanobot.cli.entry:main"
 nanobot-desktop-tui = "nanobot.cli.desktop_tui:main"
 
 [build-system]
-requires = ["hatchling", "filelock>=3.25.2"]
+requires = ["hatchling", "filelock>=3.25.2", "loguru>=0.7.3,<1.0.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.metadata]
@@ -193,6 +194,7 @@ pythonVersion = "3.11"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests", "nanobot/channels"]
+pythonpath = ["tests"]
 
 [tool.coverage.run]
 source = ["nanobot"]

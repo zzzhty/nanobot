@@ -36,6 +36,7 @@ class MessageBus:
         self._pending: set[asyncio.Task[None]] = set()
         self.outbound_recorder: Callable[[OutboundMessage], None] | None = None
         self.image_queue_admit: Callable[[InboundMessage], None] | None = None
+        self.prepare_outbound: Callable[[OutboundMessage], OutboundMessage] | None = None
 
     async def publish_inbound(self, msg: InboundMessage) -> None:
         """Publish a message from a channel to the agent."""
@@ -51,7 +52,7 @@ class MessageBus:
         return await self.inbound.get()
 
     async def publish_outbound(self, msg: OutboundMessage) -> None:
-        """Queue a routed message or event for its channel."""
+        """Let channel delivery prepare and record its envelope before queue acceptance."""
         # The delivery helper consumes this marker before publish. Drop it here
         # so a direct publish cannot store an internal flag in the outbox.
         if "_record_channel_delivery" in msg.metadata:
@@ -63,6 +64,8 @@ class MessageBus:
                     if key != "_record_channel_delivery"
                 },
             )
+        if self.prepare_outbound is not None:
+            msg = self.prepare_outbound(msg)
         if self.outbound_recorder is not None:
             self.outbound_recorder(msg)
         await self.outbound.put(msg)

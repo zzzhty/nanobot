@@ -19,6 +19,11 @@ _INDEXED_WORKSPACE_SCOPE_KEYS = ("project_path", "path", "access_mode")
 _MAX_INDEXED_WORKSPACE_SCOPE_BYTES = 4096
 
 
+def conversation_activity_ms(row: dict[str, Any]) -> int:
+    """The last interaction, not the last title or metadata edit."""
+    return max(int(_timestamp(row["visible_updated_at"]) * 1000), row["history_updated_at_ms"] or 0)
+
+
 def list_webui_sessions(
     session_manager: SessionManager,
     stored_sessions: list[dict[str, Any]] | None = None,
@@ -34,8 +39,9 @@ def list_webui_sessions(
         activity = datetime.fromtimestamp(millis / 1000).isoformat() if millis else None
         selection = SessionModelPreset.from_metadata(metadata)
         rows.append({
-            "key": row["key"], "created_at": row["created_at"],
-            "updated_at": _visible_activity_updated_at(row["updated_at"], row["visible_updated_at"], activity),
+            "key": row["key"], "created_at": row["created_at"], "archived": bool(row["archived"]),
+            "updated_at": _latest_updated_at(row["visible_updated_at"], activity) or row["updated_at"],
+            "conversation_activity_ms": conversation_activity_ms(row) or None,
             "title": row["title"], "preview": row["preview"] or row["history_preview"],
             "model_preset": selection.base_preset,
             "model_options": selection.overrides.to_dict(),
@@ -103,11 +109,3 @@ def _latest_updated_at(stored: str | None, activity: str | None) -> str | None:
     if _timestamp(activity) > _timestamp(stored):
         return activity
     return stored
-
-
-def _visible_activity_updated_at(
-    stored: str | None,
-    visible_message_at: str | None,
-    webui_activity: str | None,
-) -> str | None:
-    return _latest_updated_at(visible_message_at, webui_activity) or stored

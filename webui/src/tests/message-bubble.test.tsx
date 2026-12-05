@@ -335,6 +335,22 @@ describe("MessageBubble", () => {
     expect(pill).toHaveTextContent("hello");
   });
 
+  it("locates the actual thumbnail for each inline name, even after the first file becomes unavailable", () => {
+    render(<MessageBubble slashCommands={SLASH_COMMANDS} message={{ role: "user", id: "borrowed", createdAt: 0,
+      content: "/goal 改[Image #2: chart.png]，保留[Image #1: chart.png]，复查[Image #2: chart.png]。普通 chart.png。",
+      media: [{ kind: "image", name: "chart.png", url: "" }, { kind: "image", name: "chart.png", url: "/api/media/signed/second" }],
+    }} />);
+    const second = screen.getAllByRole("button", { name: "[Image #2: chart.png]" });
+    expect(second).toHaveLength(2);
+    expect(second[0].parentElement).toHaveTextContent("/goal 改chart.png · 2，保留chart.png · 1，复查chart.png · 2。普通 chart.png。");
+    for (const ref of second) {
+      fireEvent.click(ref);
+      expect(document.activeElement?.querySelector("img")).toHaveAttribute("src", "/api/media/signed/second");
+    }
+    fireEvent.click(screen.getByRole("button", { name: "[Image #1: chart.png]" }));
+    expect(document.activeElement).toHaveTextContent("Attachment unavailable");
+  });
+
   it("renders cross-session input with its public handle above a left-aligned bubble", () => {
     const message: UIMessage = {
       id: "session-message:message-1",
@@ -512,12 +528,18 @@ describe("MessageBubble", () => {
       deliveryStatus: "sending",
     };
 
-    const { rerender } = render(<MessageBubble message={message} />);
+    const { container, rerender } = render(<MessageBubble message={message} />);
 
-    expect(screen.getByRole("status")).toHaveTextContent("Sending");
+    const sendingStatus = screen.getByRole("status");
+    expect(sendingStatus).toHaveClass("sr-only");
+    expect(sendingStatus).toHaveTextContent("Sending");
+    expect(screen.getByText("hello")).toHaveClass("opacity-65");
+    expect(container.querySelector("[data-sending-indicator]")).toBeInTheDocument();
 
     rerender(<MessageBubble message={{ ...message, deliveryStatus: "accepted" }} />);
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.getByText("hello")).not.toHaveClass("opacity-65");
+    expect(container.querySelector("[data-sending-indicator]")).not.toBeInTheDocument();
 
     rerender(
       <MessageBubble
@@ -691,11 +713,11 @@ describe("MessageBubble", () => {
     expect(prefix).toHaveTextContent(/^!$/);
     expect(prefix).toHaveClass("font-normal");
     expect(prefix.style.color).toBe("var(--inline-reference-highlight)");
-    expect(container.querySelector("[data-user-text-bubble] p")?.textContent).toBe(content);
+    expect(container.querySelector("[data-user-message-body]")?.textContent).toBe(content);
 
     rerender(<MessageBubble message={{ ...message, content: "Explain !pwd, please!" }} />);
     expect(screen.queryByTestId("message-shell-prefix")).not.toBeInTheDocument();
-    expect(container.querySelector("[data-user-text-bubble] p")?.textContent).toBe("Explain !pwd, please!");
+    expect(container.querySelector("[data-user-message-body]")?.textContent).toBe("Explain !pwd, please!");
   });
 
   it("highlights skill references without a live skill catalog", () => {
@@ -938,9 +960,6 @@ describe("MessageBubble", () => {
 
     const token = screen.getByTestId("message-cli-mention-drawio");
     expect(token).toHaveTextContent("@Draw.io");
-    expect(token.className).not.toContain("rounded");
-    expect(token.className).not.toContain("px-");
-    expect(token).toHaveClass("text-foreground");
     expect(screen.getByTestId("message-cli-mention-logo-drawio")).toBeInTheDocument();
   });
 
@@ -957,10 +976,7 @@ describe("MessageBubble", () => {
     const token = screen.getByTestId("message-mcp-mention-browserbase");
     expect(token).toHaveTextContent("@Browserbase");
     expect(token).toHaveAttribute("title", "MCP server: Browserbase (@browserbase)");
-    expect(token).toHaveClass("text-foreground");
-    const logo = screen.getByTestId("message-mcp-mention-logo-browserbase");
-    expect(logo).toHaveClass("h-[1.1em]", "w-[1.1em]", "rounded-[0.25em]", "top-1/2", "-translate-y-1/2");
-    expect(logo.parentElement).toHaveClass("mr-1", "w-[1.1em]");
+    expect(screen.getByTestId("message-mcp-mention-logo-browserbase")).toBeVisible();
   });
 
   it.each((["cli", "mcp"] as const).flatMap((kind) => [
@@ -1491,7 +1507,7 @@ describe("MessageBubble", () => {
     const disconnect = vi.fn();
     vi.spyOn(window, "innerHeight", "get").mockReturnValue(800);
     vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
-      if (this.tagName === "P" || this.parentElement?.hasAttribute("data-user-message-clip")) {
+      if (this.hasAttribute("data-user-message-body") || this.parentElement?.hasAttribute("data-user-message-clip")) {
         return textHeight;
       }
       return 0;
@@ -1519,7 +1535,7 @@ describe("MessageBubble", () => {
       expect(wrapper).toHaveAttribute("data-user-message-collapsed", "true");
       expect(toggle).toHaveAttribute("aria-expanded", "false");
       expect(toggle).toHaveAttribute("data-thread-disclosure", "");
-      expect(toggle.getAttribute("aria-controls")).toBe(container.querySelector("[data-user-text-bubble] > p")?.id);
+      expect(toggle.getAttribute("aria-controls")).toBe(container.querySelector("[data-user-message-body]")?.id);
       expect(clip).toHaveClass("user-message-collapsible-masked");
       expect(clip.style.height).toBe("304px");
 

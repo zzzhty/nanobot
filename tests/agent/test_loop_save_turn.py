@@ -8,7 +8,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from loguru import logger
 
-from agent.session_helpers import run_session, save_completed_subagent, visible_message
+from agent.session_helpers import (
+    make_agent_loop,
+    run_session,
+    save_completed_subagent,
+    visible_message,
+)
 from nanobot.agent.context import ContextBuilder, TranscriptInput
 from nanobot.agent.dream import DreamResult
 from nanobot.agent.loop import AgentLoop
@@ -69,6 +74,7 @@ from nanobot.session.webui_turns import (
     WEBUI_TITLE_METADATA_KEY,
     WebuiTurnCoordinator,
     clean_generated_title,
+    clear_websocket_turns,
     maybe_generate_webui_title,
 )
 from nanobot.triggers.local_session_turns import LOCAL_TRIGGER_META
@@ -99,11 +105,7 @@ def _assembled_messages(
 
 
 def _mk_loop() -> AgentLoop:
-    loop = AgentLoop.__new__(AgentLoop)
-    from nanobot.config.schema import AgentDefaults
-
-    loop.max_tool_result_chars = AgentDefaults().max_tool_result_chars
-    return loop
+    return AgentLoop.__new__(AgentLoop)
 
 
 def _provider_state() -> ProviderConversationState:
@@ -134,7 +136,7 @@ def _make_full_loop(tmp_path: Path) -> AgentLoop:
     provider.estimate_prompt_tokens.return_value = (100, "test")
     provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="Test title"))
     bus = MessageBus()
-    loop = AgentLoop(
+    loop = make_agent_loop(
         bus=bus, provider=provider, workspace=tmp_path, model="test-model",
         builtin_assembly=install_goal,
     )
@@ -393,6 +395,91 @@ async def test_absolute_path_reaches_provider_as_chat(tmp_path, channel, content
         session = loop.sessions.get_or_create(f"{channel}:path")
         assert session.get_history(include_runtime_context=False)[0]["content"] == content
         assert not session.messages[0].get("_command")
+    finally:
+        await loop.aclose()
+
+
+def _project_skill(project: Path, name: str, body: str, *, always: bool = False) -> Path:
+    path = project / ".agents" / "skills" / name / "SKILL.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = "always: true\n" if always else ""
+    path.write_text(f"---\nname: {name}\ndescription: {project.name} {name}\n{flags}---\n{body}", encoding="utf-8")
+    return path
+
+
+@pytest.mark.asyncio
+async def test_model_turns_use_separate_project_catalogs(tmp_path: Path) -> None:
+    projects = [tmp_path / name for name in ("alpha", "beta")]
+    loop = _make_full_loop(tmp_path / "agent")
+    inputs = []
+    for project in projects:
+        _project_skill(project, "policy", f"Policy for {project.name}", always=True)
+        _project_skill(project, "review", f"Procedure for {project.name}")
+        inputs.append(InboundMessage(
+            "websocket", "user", project.name, "Use $review",
+            metadata={"workspace_scope": {"project_path": str(project), "access_mode": "restricted"}},
+        ))
+    try:
+        await asyncio.gather(*(loop._process_message(msg) for msg in inputs))
+        requests = [call.kwargs["messages"] for call in loop.provider.chat_stream_with_retry.await_args_list]
+        assert len(requests) == 2
+        for project in projects:
+            messages, = [rows for rows in requests if f"Policy for {project.name}" in rows[0]["content"]]
+            assert f"{project.name} review" in messages[0]["content"]
+            assert f"Procedure for {project.name}" in messages[-1]["content"]
+            other, = (p for p in projects if p != project)
+            assert f"Policy for {other.name}" not in messages[0]["content"]
+            assert f"Procedure for {other.name}" not in messages[-1]["content"]
+    finally:
+        for msg in inputs:
+            clear_websocket_turns(msg.chat_id)
+        await loop.aclose()
+
+
+@pytest.mark.asyncio
+async def test_injected_skill_uses_turn_snapshot_and_next_turn_refreshes(tmp_path: Path) -> None:
+    loop = _make_full_loop(tmp_path / "agent")
+    project = tmp_path / "project"
+    _project_skill(project, "review", "Original procedure")
+    metadata = {"workspace_scope": {"project_path": str(project), "access_mode": "restricted"}}
+    queue = asyncio.Queue()
+    requests = []
+
+    async def respond(*, messages, **_kwargs):
+        requests.append(messages)
+        if len(requests) == 1:
+            _project_skill(project, "review", "Revised procedure")
+            queue.put_nowait(InboundMessage("websocket", "user", "first", "Now use $review", metadata=metadata))
+        return LLMResponse(content="ok")
+
+    loop.provider.chat_stream_with_retry = respond
+    try:
+        await loop._process_message(InboundMessage("websocket", "user", "first", "hello", metadata=metadata),
+                                    pending_queue=queue)
+        assert len(requests) == 2
+        assert "Original procedure" in requests[1][-1]["content"]
+        await loop._process_message(InboundMessage("websocket", "user", "next", "Use $review", metadata=metadata))
+        assert "Revised procedure" in requests[-1][-1]["content"]
+    finally:
+        clear_websocket_turns("first")
+        clear_websocket_turns("next")
+        await loop.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_prompt_build_releases_skill_snapshot(tmp_path: Path, monkeypatch) -> None:
+    loop = _make_full_loop(tmp_path)
+    _project_skill(tmp_path, "review", "Original instructions")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "_persist_user_message_early", AsyncMock(side_effect=RuntimeError("save failed")))
+            with pytest.raises(RuntimeError, match="save failed"):
+                await loop._process_message(InboundMessage("cli", "user", "failed", "Use $review"))
+        _project_skill(tmp_path, "review", "Updated instructions")
+        await loop._process_message(InboundMessage("cli", "user", "retry", "Use $review"))
+        messages = loop.provider.chat_stream_with_retry.await_args.kwargs["messages"]
+        assert "Updated instructions" in messages[-1]["content"]
+        assert "Original instructions" not in messages[-1]["content"]
     finally:
         await loop.aclose()
 
@@ -1325,7 +1412,7 @@ async def test_explicit_recovery_continues_without_fake_user_history(tmp_path: P
 @pytest.mark.asyncio
 async def test_same_run_goal_preserves_streaming_route_metadata(tmp_path: Path) -> None:
     loop = _make_full_loop(tmp_path)
-    loop.max_iterations = 1
+    loop.settings_store.update(max_tool_iterations=1)
     session = await loop.sessions.state.get("feishu:c-stream")
     await loop.sessions.state.update_metadata(session.key, {GOAL_STATE_KEY: {
         "status": "active", "objective": "Finish the streamed long goal.",
@@ -1371,7 +1458,7 @@ async def test_stop_during_committed_goal_checkpoint_settles_queued_command(
     loop = _make_full_loop(tmp_path)
     loop.provider.aclose = AsyncMock()
     loop.consolidator.compact_idle_session = AsyncMock()
-    loop.max_iterations = 1
+    loop.settings_store.update(max_tool_iterations=1)
     gate = asyncio.Semaphore(1)
     loop._concurrency_gate = gate
     session = loop.sessions.get_or_create("websocket:committed-checkpoint")
@@ -1525,12 +1612,11 @@ async def test_stop_during_committed_goal_checkpoint_settles_queued_command(
 @pytest.mark.parametrize("operation", ["reset", "delete"])
 async def test_active_goal_checkpoint_cannot_revive_an_old_generation(tmp_path: Path, operation):
     loop = _make_full_loop(tmp_path)
-    loop.max_iterations = 1
+    loop.settings_store.update(max_tool_iterations=1)
     session = await loop.sessions.state.get("websocket:old-generation")
     await loop.sessions.state.update_metadata(session.key, {
         GOAL_STATE_KEY: {"status": "active", "objective": "Old goal."},
     })
-    waiting, release = asyncio.Event(), asyncio.Event()
     calls = 0
 
     async def respond(**kwargs):
@@ -1541,23 +1627,19 @@ async def test_active_goal_checkpoint_cannot_revive_an_old_generation(tmp_path: 
             return LLMResponse(content=None, tool_calls=[ToolCallRequest(
                 id="list", name="list_dir", arguments={"path": "."},
             )])
-        waiting.set()
-        await release.wait()
-        return LLMResponse(content="Old generation's late answer.")
-
-    loop.provider.chat_stream_with_retry = AsyncMock(side_effect=respond)
-    worker = asyncio.create_task(run_session(loop, InboundMessage(
-        channel="websocket", sender_id="user", chat_id="old-generation", content="Continue",
-        metadata={"webui": True},
-    )))
-    try:
-        await asyncio.wait_for(waiting.wait(), 5)
+        # Invalidate the original session while its second model call is in flight.
         if operation == "reset":
             await loop.sessions.state.reset(session.key)
         else:
             assert await loop.sessions.state.delete(session.key, expected_generation=session.generation)
-        release.set()
-        await asyncio.wait_for(worker, 5)
+        return LLMResponse(content="Old generation's late answer.")
+
+    loop.provider.chat_stream_with_retry = AsyncMock(side_effect=respond)
+    try:
+        await run_session(loop, InboundMessage(
+            channel="websocket", sender_id="user", chat_id="old-generation", content="Continue",
+            metadata={"webui": True},
+        ))
         current = await loop.sessions.state.read(session.key)
         if operation == "reset":
             assert current is not None and current.generation != session.generation
@@ -1567,9 +1649,6 @@ async def test_active_goal_checkpoint_cannot_revive_an_old_generation(tmp_path: 
             assert current is None
         assert calls == 2
     finally:
-        release.set()
-        await loop._cancel_active_tasks(session.key)
-        await asyncio.gather(worker, return_exceptions=True)
         await loop.aclose()
 
 
@@ -2058,9 +2137,9 @@ async def test_system_subagent_followup_uses_common_turn_lifecycle(tmp_path: Pat
     ):
         original = getattr(loop, name)
 
-        async def record(ctx, *, _original=original, _name=name):
+        async def record(ctx, *, _original=original, _name=name, **kwargs):
             visited.append(_name)
-            return await _original(ctx)
+            return await _original(ctx, **kwargs)
 
         setattr(loop, name, record)
 
@@ -2543,7 +2622,7 @@ def test_save_turn_drops_duplicate_tool_result_ids() -> None:
 
 async def test_stop_during_goal_completion_publishes_one_terminal_event(tmp_path):
     loop = _make_full_loop(tmp_path)
-    loop.max_iterations = 1
+    loop.settings_store.update(max_tool_iterations=1)
     key = "websocket:goal-completion"
     await loop.sessions.state.get(key)
     await loop.sessions.state.update_metadata(key, {

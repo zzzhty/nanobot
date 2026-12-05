@@ -7,6 +7,7 @@ import pytest
 import tiktoken
 
 from agent.runner_helpers import make_run_spec
+from agent.session_helpers import make_agent_loop
 from nanobot.agent.context import TranscriptInput
 from nanobot.agent.context_governance import (
     BACKFILL_CONTENT,
@@ -194,7 +195,7 @@ async def test_runner_summarizes_history_and_preserves_current_input(monkeypatch
             {"role": "user", "content": "old question"},
             {"role": "assistant", "content": old_answer},
         ],
-        "existing checkpoint",
+        "existing checkpoint", None,
     )
     assert requests[0][0] == [
         {"role": "system", "content": "fresh checkpoint"},
@@ -239,7 +240,7 @@ async def test_runner_rejects_oversized_delta_without_summarizable_history(monke
 
     consolidate.assert_awaited_once_with(
         [{"role": "system", "content": "system"}],
-        None,
+        None, None,
     )
     provider.chat_stream_with_retry.assert_not_awaited()
 
@@ -431,7 +432,7 @@ async def test_runner_keeps_current_tool_exchange_outside_summary(monkeypatch):
     provider.can_resume_conversation_state.return_value = False
     responses = [
         LLMResponse(
-            content=None,
+            content=None, usage=LLMUsage.reported(input_tokens=100, output_tokens=4),
             tool_calls=[ToolCallRequest(id="call-1", name="inspect", arguments={})],
         ),
         LLMResponse(content="done"),
@@ -476,13 +477,11 @@ async def test_runner_keeps_current_tool_exchange_outside_summary(monkeypatch):
         max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
     ))
 
-    consolidate.assert_awaited_once_with(
-        [
-            {"role": "system", "content": "system"},
-            {"role": "user", "content": "inspect the project"},
-        ],
-        None,
-    )
+    consolidate.assert_awaited_once()
+    history, _, prefix = consolidate.await_args.args
+    assert history == prefix.messages == requests[0]
+    assert prefix.input_tokens == 100
+    assert [m["role"] for m in history] == ["system", "user"]
     assert [message["role"] for message in requests[1]] == [
         "system", "user", "assistant", "tool",
     ]
@@ -612,24 +611,17 @@ async def test_runner_refuses_checkpoint_that_cannot_fit_with_delta(monkeypatch)
     provider.chat_stream_with_retry.assert_not_awaited()
 
 
-@pytest.mark.parametrize("context_window, omitted_count, fallback", [
+@pytest.mark.parametrize("context_window, omitted_count, use_bytes", [
     (200_000, 1, True), (100_000, 2, True), (40_000, 2, False),
 ])
 async def test_runner_recovers_oversized_file_read_delta(
-    tmp_path, monkeypatch, context_window, omitted_count, fallback,
+    tmp_path, monkeypatch, context_window, omitted_count, use_bytes, byte_encoding,
 ):
     from nanobot.agent.tools.filesystem import ReadFileTool
     from nanobot.agent.tools.registry import ToolRegistry
 
-    # A cold/offline tokenizer must exercise the same conservative count as #5879.
-    if fallback:
-        monkeypatch.setattr(
-            "nanobot.utils.helpers._get_token_encoding",
-            MagicMock(side_effect=RuntimeError("tokenizer unavailable")),
-        )
-    else:
-        encoding = tiktoken.get_encoding("cl100k_base")
-        monkeypatch.setattr("nanobot.utils.helpers._get_token_encoding", lambda: encoding)
+    encoding = byte_encoding if use_bytes else tiktoken.get_encoding("cl100k_base")
+    monkeypatch.setattr("nanobot.utils.token_encoding._encoding", encoding)
     paths = [tmp_path / f"result-{index}.json" for index in range(3)]
     for path in paths:
         path.write_text("record, " * 10_000, encoding="utf-8")
@@ -690,19 +682,19 @@ async def test_runner_recovers_oversized_file_read_delta(
     assert not (tmp_path / ".nanobot" / "tool-results").exists()
 
 
-@pytest.mark.parametrize("fallback, same_round, context_window", [
+@pytest.mark.parametrize("use_bytes, same_round, context_window", [
     (False, True, 200_000),
     (False, False, 40_000),
     (True, False, 200_000),
 ])
 async def test_file_reads_that_fit_each_round_are_not_omitted(
-    tmp_path, monkeypatch, fallback, same_round, context_window,
+    tmp_path, monkeypatch, byte_encoding, use_bytes, same_round, context_window,
 ):
     from nanobot.agent.tools.filesystem import ReadFileTool
     from nanobot.agent.tools.registry import ToolRegistry
 
-    encoding = None if fallback else tiktoken.get_encoding("cl100k_base")
-    monkeypatch.setattr("nanobot.utils.helpers._get_token_encoding", lambda: encoding)
+    encoding = byte_encoding if use_bytes else tiktoken.get_encoding("cl100k_base")
+    monkeypatch.setattr("nanobot.utils.token_encoding._encoding", encoding)
     paths = [tmp_path / f"result-{index}.json" for index in range(3)]
     for path in paths:
         path.write_text("record, " * 10_000, encoding="utf-8")
@@ -743,17 +735,13 @@ async def test_file_reads_that_fit_each_round_are_not_omitted(
 
 @pytest.mark.parametrize("structured_transcript", [True, False])
 async def test_recovered_file_read_results_survive_session_replay(
-    tmp_path, monkeypatch, structured_transcript,
+    tmp_path, structured_transcript,
 ):
     from nanobot.agent.loop import AgentLoop
     from nanobot.agent.tools.filesystem import ReadFileTool
     from nanobot.agent.tools.registry import ToolRegistry
     from nanobot.session.manager import SessionManager
 
-    monkeypatch.setattr(
-        "nanobot.utils.helpers._get_token_encoding",
-        MagicMock(side_effect=RuntimeError("tokenizer unavailable")),
-    )
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     paths = [workspace / f"result-{index}.json" for index in range(3)]
@@ -798,6 +786,7 @@ async def test_recovered_file_read_results_survive_session_replay(
     manager.save(session)
     reopened = SessionManager(workspace, sessions_root=tmp_path / "sessions").get_existing(session.key)
     assert reopened is not None
+    reopened.add_message("user", "which files are still pending?")
     replayed = [message for message in reopened.get_history() if message["role"] == "tool"]
     assert replayed == delivered
     provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="ready"))
@@ -806,7 +795,7 @@ async def test_recovered_file_read_results_survive_session_replay(
         provider, tools=tools, model="test-model", workspace=workspace,
         initial_messages=None,
         transcript_input=TranscriptInput(
-            history=reopened.get_history(), current_message="which files are still pending?",
+            history=reopened.get_history(), current_message=None,
             session_summary=reopened.metadata["_last_summary"],
         ),
         transcript_builder=_build_transcript,
@@ -1562,7 +1551,6 @@ async def test_runner_drops_orphan_tool_results_before_model_request():
 
 @pytest.mark.asyncio
 async def test_backfill_repairs_model_context_without_shifting_save_turn_boundary(tmp_path):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
 
@@ -1571,7 +1559,7 @@ async def test_backfill_repairs_model_context_without_shifting_save_turn_boundar
     response = LLMResponse(content="new answer", tool_calls=[], usage=None)
     provider.chat_stream_with_retry = AsyncMock(return_value=response)
 
-    loop = AgentLoop(
+    loop = make_agent_loop(
         bus=MessageBus(),
         provider=provider,
         workspace=tmp_path,

@@ -10,9 +10,19 @@ for (const theme of ["light", "dark"] as const) {
       await expect(incoming).toHaveCount(2);
       await expect(incoming.first().getByText("@mira", { exact: true })).toBeVisible();
       await expect(incoming.first().getByText("Looks good.", { exact: true })).toBeVisible();
+      const review = incoming.last();
+      const expand = review.getByRole("button", { name: "Show more" });
+      const releaseNotes = review.getByRole("link", { name: "Release notes" });
+      const endFits = () => releaseNotes.evaluate(link => {
+        const clip = link.closest("[data-user-message-clip]")!.getBoundingClientRect();
+        return link.getBoundingClientRect().bottom <= clip.bottom + 1;
+      });
+      await expect(incoming.first().getByRole("button", { name: "Show more" })).toHaveCount(0);
+      await expect(expand).toHaveAttribute("aria-expanded", "false");
+      await expect.poll(endFits).toBe(false);
       await expect(incoming.last().locator("strong")).toHaveText("Review notes");
       await expect(incoming.last().locator("li")).toHaveCount(2);
-      await expect(incoming.last().getByRole("link", { name: "Release notes" })).toHaveAttribute("href", "https://example.com/release-notes");
+      await expect(releaseNotes).toHaveAttribute("href", "https://example.com/release-notes");
       const code = incoming.last().locator("pre");
       await expect(code).toBeVisible();
 
@@ -31,7 +41,7 @@ for (const theme of ["light", "dark"] as const) {
       }
       const layout = await pane.evaluate((main) => {
         const rows = [...main.querySelectorAll<HTMLElement>("[data-session-message]")];
-        const own = main.querySelector<HTMLElement>("[data-user-text-bubble] > p")!;
+        const own = main.querySelector<HTMLElement>("[data-user-text-bubble] > [data-user-message-body]")!;
         const ownStyle = getComputedStyle(own);
         const ownRect = own.getBoundingClientRect();
         const threadRow = own.closest<HTMLElement>("[data-thread-display-unit]")!;
@@ -44,16 +54,16 @@ for (const theme of ["light", "dark"] as const) {
           ownRight: ownRect.right,
           ownBackground: ownStyle.backgroundColor,
           ownRadius: ownStyle.borderRadius,
-          ownPadding: ownStyle.padding,
+          ownPaddingTop: ownStyle.paddingTop,
           pageOverflows: document.documentElement.scrollWidth > innerWidth,
           bubbles: rows.map((row) => {
-            const bubble = row.querySelector<HTMLElement>("[data-assistant-selectable]")!.parentElement!;
+            const bubble = row.querySelector<HTMLElement>("[data-theme-surface]")!;
             const style = getComputedStyle(bubble);
             const rect = bubble.getBoundingClientRect();
             const handle = row.firstElementChild!.firstElementChild!.getBoundingClientRect();
             const body = bubble.querySelector("[data-assistant-selectable]")!.getBoundingClientRect();
             return { left: rect.left, top: rect.top, width: rect.width, background: style.backgroundColor,
-              radius: style.borderRadius, padding: style.padding, handleBottom: handle.bottom,
+              radius: style.borderRadius, paddingTop: style.paddingTop, handleBottom: handle.bottom,
               handleLeft: handle.left, bodyLeft: body.left };
           }),
         };
@@ -66,7 +76,7 @@ for (const theme of ["light", "dark"] as const) {
         expect(bubble.width).toBeLessThanOrEqual(Math.min(layout.available * 0.85, 576) + 1);
         expect(bubble.background).toBe(layout.ownBackground);
         expect(bubble.radius).toBe(layout.ownRadius);
-        expect(bubble.padding).toBe(layout.ownPadding);
+        expect(bubble.paddingTop).toBe(layout.ownPaddingTop);
         expect(bubble.handleBottom).toBeLessThan(bubble.top);
         expect(Math.abs(bubble.handleLeft - bubble.bodyLeft)).toBeLessThan(1);
       }
@@ -108,6 +118,11 @@ for (const theme of ["light", "dark"] as const) {
         await pane.evaluate(node => { node.style.maxWidth = "550px"; });
         await expect(menu).toHaveAttribute("aria-expanded", "false");
       }
+      await expand.click();
+      await expect.poll(endFits).toBe(true);
+      await review.getByRole("button", { name: "Show less" }).click();
+      await expect(expand).toHaveAttribute("aria-expanded", "false");
+      await expect.poll(endFits).toBe(false);
     });
   }
 }
@@ -147,4 +162,30 @@ test("triggered replies keep the ordinary reply column with and without side act
   expect((await triggered.boundingBox())!.x).toBeCloseTo(left, 0);
   await side.locator("[data-automation-trigger]").focus();
   await expect(page.getByRole("tooltip")).toHaveText("Release monitor");
+});
+
+test("wrapped reply selection keeps the native range for copy and follow-up", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/browser/fixture.html?case=session-messages");
+  const reply = page.locator(".markdown-content p").filter({ hasText: "Thanks, I will keep those details." });
+  await reply.scrollIntoViewIfNeeded();
+  const text = await reply.evaluate(p => {
+    p.style.maxWidth = "12ch";
+    const range = document.createRange();
+    range.selectNodeContents(p);
+    const selection = getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return selection.toString();
+  });
+  const ink = reply.locator(".selection-ink");
+  await expect(ink.locator("rect").nth(1)).toHaveAttribute("rx", "4");
+  await expect.poll(() => reply.evaluate(p => getComputedStyle(p, "::selection").backgroundColor)).toBe("rgba(0, 0, 0, 0)");
+  await page.keyboard.press("ControlOrMeta+c");
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(text);
+  await page.emulateMedia({ forcedColors: "active" });
+  await expect(ink).toBeHidden();
+  await page.getByRole("button", { name: "Ask about selection" }).click();
+  await expect(page.getByRole("status").filter({ hasText: text })).toBeVisible();
+  await expect(ink).toHaveCount(0);
 });

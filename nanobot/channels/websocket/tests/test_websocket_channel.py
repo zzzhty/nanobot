@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 import websockets
+from agent.session_helpers import make_agent_loop
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
@@ -49,8 +50,9 @@ from nanobot.channels.websocket.runtime import (
 )
 from nanobot.command.builtin import cmd_dream
 from nanobot.command.router import CommandContext
+from nanobot.config.live_settings import SettingsStore
 from nanobot.config.loader import load_config, save_config
-from nanobot.config.schema import Config, ModelAPIConfig, ModelPresetConfig
+from nanobot.config.schema import AgentDefaults, Config, ModelAPIConfig, ModelPresetConfig
 from nanobot.pairing.events import PairingChanged
 from nanobot.providers.base import LLMUsage
 from nanobot.runtime_context import RUNTIME_CONTEXT_INPUT_META, WEBUI_QUOTE_SOURCE
@@ -1626,8 +1628,50 @@ async def test_webui_persists_sidebar_state_larger_than_http_request_line(
         "event": "webui_response",
         "request_id": request_id,
         "ok": True,
-        "result": {**saved, "archived_keys": []},
+        "result": saved,
     }
+
+
+@pytest.mark.asyncio
+async def test_archive_request_broadcasts_list_invalidation_only_on_success(bus, tmp_path, monkeypatch):
+    monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
+    sessions = SessionManager(tmp_path)
+    for key in ("websocket:a", "websocket:b"):
+        await sessions.state.import_messages(key, [{"role": "user", "content": "saved"}])
+    channel = _ch(bus, session_manager=sessions)
+    source, peer = AsyncMock(), AsyncMock()
+    source.request = SimpleNamespace(headers=Headers())
+    channel._webui_connections.update({source, peer})
+    channel._register_connection_outbound(peer)
+
+    async def request(request_id, keys, archived, connection=source):
+        await channel._dispatch_envelope(connection, "webui-client", {
+            "type": "webui_request", "action": "sessions.archive", "request_id": request_id,
+            "payload": {"keys": keys, "archived": archived},
+        })
+        await asyncio.gather(*tuple(channel._commands.request_tasks.values()))
+        return json.loads(connection.send.await_args.args[0])
+
+    try:
+        result = await request("archive-a", ["websocket:a"], True)
+        assert result["ok"] and result["result"] == {"ok": True}
+        assert json.loads(peer.send.await_args.args[0]) == {"event": "sessions_changed"}
+        assert (await request("archive-b", ["websocket:b"], True, peer))["ok"]
+        assert await sessions.state.archived_keys() == ["websocket:a", "websocket:b"]
+        assert (await request("restore", ["websocket:a"], False))["ok"]
+        assert await sessions.state.archived_keys() == ["websocket:b"]
+        peer.send.reset_mock()
+        for i, (keys, archived) in enumerate([
+            (["websocket:b", 1], False), (["slack:C1"], True), ("websocket:b", True),
+            (["websocket:b"], "false"), (["websocket:"], True),
+        ]):
+            result = await request(f"invalid-{i}", keys, archived)
+            assert not result["ok"] and result["error"]["status"] == 400
+        peer.send.assert_not_awaited()
+        assert await sessions.state.archived_keys() == ["websocket:b"]
+    finally:
+        await channel.stop()
+        await sessions.state.aclose()
 
 
 @pytest.mark.asyncio
@@ -1674,8 +1718,8 @@ async def test_webui_sidebar_state_update_broadcasts_workbench_to_other_devices(
         await asyncio.gather(*tuple(channel._commands.request_tasks.values()))
         event = json.loads(other_device.send.await_args.args[0])
         assert event["event"] == "sidebar_state_updated"
-        assert event["state"]["archived_keys"] == ["websocket:b"]
-        assert await sessions.state.archived_keys() == ["websocket:b"]
+        assert "archived_keys" not in event["state"]
+        assert await sessions.state.archived_keys() == []
         assert event["state"]["workbench"] == state["workbench"]
         persisted = json.loads((tmp_path / "webui" / "sidebar-state.json").read_text(encoding="utf-8"))
         assert "archived_keys" not in persisted
@@ -2800,45 +2844,20 @@ async def test_send_file_edit_progress_uses_file_edit_event() -> None:
     mock_ws = AsyncMock()
     channel._attach(mock_ws, "chat-1")
 
+    edit = {
+        "version": 1, "phase": "end", "call_id": "call-2", "tool": "write_file",
+        "path": "src/app.py", "added": 1, "deleted": 1, "approximate": False, "status": "done",
+        "turn_diff": {"added": 0, "deleted": 0},
+    }
     await channel.send(OutboundMessage(
         channel="websocket",
         chat_id="chat-1",
         content="",
-        event=ProgressEvent(
-            file_edit_events=[
-                {
-                    "version": 1,
-                    "phase": "start",
-                    "call_id": "call-1",
-                    "tool": "write_file",
-                    "path": "src/app.py",
-                    "added": 12,
-                    "deleted": 2,
-                    "approximate": True,
-                    "status": "editing",
-                }
-            ],
-        ),
+        event=ProgressEvent(file_edit_events=[edit]),
     ))
 
     payload = json.loads(mock_ws.send.await_args.args[0])
-    assert payload == {
-        "event": "file_edit",
-        "chat_id": "chat-1",
-        "edits": [
-            {
-                "version": 1,
-                "phase": "start",
-                "call_id": "call-1",
-                "tool": "write_file",
-                "path": "src/app.py",
-                "added": 12,
-                "deleted": 2,
-                "approximate": True,
-                "status": "editing",
-            }
-        ],
-    }
+    assert payload == {"event": "file_edit", "chat_id": "chat-1", "edits": [edit]}
 
 
 @pytest.mark.asyncio
@@ -3581,6 +3600,13 @@ async def test_deferred_dream_reply_is_delivered_and_replayed_after_command_turn
             assert replay[key] == reply[key]
 
 
+def _restart_agent(monkeypatch, restarted):
+    # Keep every process-level action inside the test, including unexpected restart modes.
+    monkeypatch.setattr("nanobot.command.builtin.os", SimpleNamespace(execv=lambda *_: restarted.set()))
+    monkeypatch.setattr("nanobot.command.builtin.subprocess", SimpleNamespace())
+    return SimpleNamespace(settings_store=SettingsStore.from_defaults(AgentDefaults(), restart_mode="exec"))
+
+
 @pytest.mark.asyncio
 async def test_restart_waits_for_websocket_confirmation_write(monkeypatch) -> None:
     from nanobot.channels.manager import ChannelManager
@@ -3593,7 +3619,7 @@ async def test_restart_waits_for_websocket_confirmation_write(monkeypatch) -> No
         writing.set()
         await release.wait()
 
-    monkeypatch.setattr("nanobot.command.builtin.os.execv", lambda *_: restarted.set())
+    agent = _restart_agent(monkeypatch, restarted)
     monkeypatch.setattr("nanobot.command.builtin.set_restart_notice_to_env", lambda **_: None)
     channel = _ch(MessageBus())
     socket = AsyncMock()
@@ -3601,7 +3627,7 @@ async def test_restart_waits_for_websocket_confirmation_write(monkeypatch) -> No
     channel._attach(socket, "control")
     msg = InboundMessage("websocket", "user", "control", "/restart")
     context = CommandContext(msg=msg, session=None, key=msg.session_key, raw=msg.content,
-                             loop=cast(Any, SimpleNamespace(restart_mode="exec")))
+                             loop=cast(Any, agent))
     try:
         await ChannelManager._send_once(channel, await cmd_restart(context))
         await asyncio.wait_for(writing.wait(), 2)
@@ -5013,7 +5039,6 @@ async def test_image_settings_hot_reload_without_restart(
     provider_name: str,
     start_listener,
 ) -> None:
-    from nanobot.agent.loop import AgentLoop
     from nanobot.agent.tools.image_generation import (
         ImageGenerationTool,
         reload_image_generation_tool,
@@ -5031,7 +5056,7 @@ async def test_image_settings_hot_reload_without_restart(
     runtime_bus = MessageBus()
     provider = MagicMock(aclose=AsyncMock())
     provider.get_default_model.return_value = "test-model"
-    agent = AgentLoop(bus=runtime_bus, provider=provider, workspace=tmp_path)
+    agent = make_agent_loop(bus=runtime_bus, provider=provider, workspace=tmp_path)
 
     async def image_reload() -> dict[str, Any]:
         return await reload_image_generation_tool(
@@ -6098,7 +6123,8 @@ def test_sessions_list_reports_only_live_runs(monkeypatch, retired: bool) -> Non
             "updated_at": "2026-05-19T10:01:00Z",
         },
     ]
-    session_manager.state.query_metadata = AsyncMock(side_effect=lambda project: project([]))
+    session_manager.state.archives_imported = AsyncMock(return_value=True)
+    session_manager.state.query_metadata = AsyncMock(side_effect=lambda project, **filters: project([]))
     monkeypatch.setattr(ws_http_module, "list_webui_sessions", lambda _session_manager, _stored: sessions)
     handle = session_handle_for_name("websocket:chat-1", "luma")
     monkeypatch.setattr(

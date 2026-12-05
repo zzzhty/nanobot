@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 
@@ -160,6 +160,41 @@ async function flushStreamFrame() {
 }
 
 describe("useNanobotStream", () => {
+  it("refreshes an edited transcript without losing live replies received before the read completes", async () => {
+    const { client, receive } = createStreamClient();
+    const cache = new ThreadMessageCache(() => false);
+    const chat_id = "edited";
+    const page = { before_cursor: "earlier", has_more_before: true, user_message_offset: 4 };
+    const thread = (id: string, text: string) => ({ schemaVersion: 3, projection: "events", page,
+      events: [{ event: "user_message", chat_id, turn_id: id, starts_turn: true, turn_seq: 1, text }] });
+    let resolveRead!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { resolveRead = resolve; });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json(thread("old", "Original"))).mockReturnValue(pending));
+    const wrapper = ({ children }: { children: ReactNode }) => <ClientProvider client={client} token="tok">{children}</ClientProvider>;
+    const first = renderHook(() => useNanobotStream(chat_id, EMPTY_MESSAGES, false,
+      undefined, undefined, [], { key: `websocket:${chat_id}`, cache }), { wrapper });
+    try {
+      await waitFor(() => expect(first.result.current.messages.map(row => row.content)).toEqual(["Original"]));
+      act(() => {
+        receive({ event: "delta", chat_id, turn_id: "old", stream_id: "old-answer", turn_seq: 2, text: "Discarded pending output" });
+        receive({ event: "history_invalidated", chat_id });
+        receive({ event: "delta", chat_id, turn_id: "new", stream_id: "new-answer", turn_seq: 2, text: "New reply" });
+      });
+      await flushStreamFrame();
+      expect(first.result.current.messages.map(row => row.content)).toEqual(["New reply"]);
+      act(() => {
+        receive({ event: "user_message", chat_id, turn_id: "followup", starts_turn: true, turn_seq: 1, text: "Next question" });
+        receive({ event: "delta", chat_id, turn_id: "followup", stream_id: "next", turn_seq: 2, text: "Next reply" });
+      });
+      await act(async () => resolveRead(Response.json(thread("new", "Edited"))));
+      const expected = ["Edited", "New reply", "Next question", "Next reply"];
+      expect(first.result.current.messages.map(row => row.content)).toEqual(expected);
+      expect(first.result.current.history).toMatchObject({ beforeCursor: "earlier", userMessageOffset: 4 });
+      first.unmount();
+      expect(cache.get(chat_id)?.projection.messages.map(row => row.content)).toEqual(expected);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("updates the command source on exec results, not on streamed text, and scopes it to the chat", async () => {
     const fake = fakeClient();
     const initial: UIMessage[] = Array.from({ length: 500 }, (_, index) => ({
@@ -2596,7 +2631,7 @@ describe("useNanobotStream", () => {
     expect(state("late-echo")).toBeUndefined();
   });
 
-  it.each(["stop", "cancelled by another tab", "disconnect"])("drops the temporary waiting hint on %s", (event) => {
+  it.each(["stop", "cancelled by another tab", "disconnect"])("keeps the waiting hint until cancellation or disconnect (%s)", (event) => {
     const fake = fakeClient();
     const chat = "chat-processing";
     const { result } = renderHook(() => useNanobotStream(chat, EMPTY_MESSAGES), { wrapper: wrap(fake.client) });
@@ -2612,7 +2647,7 @@ describe("useNanobotStream", () => {
       else fake.emit(chat, { event: "turn_end", chat_id: chat, turn_id: "active", outcome: "cancelled" });
     });
     expect(result.current.messages[0]).toMatchObject({ content: "follow-up", deliveryStatus: "accepted" });
-    expect(result.current.messages[0].processingStatus).toBeUndefined();
+    expect(result.current.messages[0].processingStatus).toBe(event === "stop" ? "pending" : undefined);
   });
 
   it("projects a user turn submitted from another attached client exactly once", () => {
@@ -3205,7 +3240,13 @@ describe("useNanobotStream", () => {
     });
 
     expect(fake.client.sendMessage).toHaveBeenLastCalledWith("chat-stop", "/stop");
-    expect(fake.client.finishRunLocally).toHaveBeenCalledWith("chat-stop");
+    expect(result.current.stopPending).toBe(true);
+    expect(result.current.isStreaming).toBe(true);
+    act(() => result.current.stop());
+    expect(fake.client.sendMessage.mock.calls.filter(([, content]) => content === "/stop")).toHaveLength(1);
+    const turnId = result.current.messages[0].turnId!;
+    act(() => fake.emit("chat-stop", { event: "turn_end", chat_id: "chat-stop", turn_id: turnId, outcome: "cancelled" }));
+    expect(result.current.stopPending).toBe(false);
     expect(result.current.isStreaming).toBe(false);
     expect(result.current.messages).toHaveLength(1);
     expect(result.current.messages[0].content).toBe("long task");
@@ -4023,9 +4064,11 @@ it("projects active model usage without ending the turn and ignores late usage a
   expect(result.current.isStreaming).toBe(true);
   expect(composerUsageSnapshots(result.current.messages, result.current.modelRequests).at(-1)?.usage?.context_tokens).toBe(105000);
   act(() => result.current.stop());
+  expect(result.current.isStreaming).toBe(true);
+  act(() => fake.emit("chat-model", { ...envelope, event: "turn_end", turn_seq: 3, outcome: "cancelled" }));
   expect(result.current.isStreaming).toBe(false);
   act(() => fake.emit("chat-model", { ...envelope, event: "model_request", request_id: "late", run_id: "run",
-    sequence: 3, turn_seq: 3, phase: "completed", usage: { prompt_tokens: 999, completion_tokens: 1,
+    sequence: 3, turn_seq: 4, phase: "completed", usage: { prompt_tokens: 999, completion_tokens: 1,
       context_tokens: 999, request_count: 2 } }));
   expect(result.current.isStreaming).toBe(false);
   expect(composerUsageSnapshots(result.current.messages, result.current.modelRequests).at(-1)?.usage?.context_tokens).toBe(105000);

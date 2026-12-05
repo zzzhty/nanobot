@@ -19,7 +19,7 @@ from websockets.exceptions import InvalidStatus
 from websockets.http11 import Request
 
 from nanobot.channels.websocket.binary_http import BinaryHTTPBridge
-from nanobot.channels.websocket.runtime import WebSocketConfig
+from nanobot.channels.websocket.runtime import TrustedProxyAuthConfig, WebSocketConfig
 from nanobot.webui import remote_ssh
 from nanobot.webui.client_contract import webui_contract
 from nanobot.webui.gateway_services import build_gateway_services
@@ -29,6 +29,7 @@ from nanobot.webui.remote_ssh import RemoteProfile, open_tunnel
 
 ROOT = "synthetic-remote-root"
 MEDIA = "/api/media/AAAAAAAAAAAAAAAAAAAAAA/remoteFilePayload"
+SIZED_MEDIA = MEDIA + "#nb-size=13x7"
 
 
 @pytest.fixture
@@ -78,7 +79,7 @@ async def remote(tmp_path, monkeypatch):
             if path == "/api/block":
                 state.entered.set()
                 await state.block.wait()
-            response = connection.respond(200, json.dumps({"text": f"![image]({MEDIA})"}))
+            response = connection.respond(200, json.dumps({"text": f"![image]({SIZED_MEDIA})"}))
             response.headers["Content-Type"] = "application/json"
             response.headers["Set-Cookie"] = "credential=" + ROOT
             return response
@@ -101,7 +102,7 @@ async def remote(tmp_path, monkeypatch):
         assert ws in services.endpoint.webui_connections
         assert ws.request.headers.get("X-Nanobot-Auth") is None
         try:
-            await ws.send(json.dumps({"ready": True, "media": MEDIA,
+            await ws.send(json.dumps({"ready": True, "media": SIZED_MEDIA,
                                       "query": parse_qs(urlsplit(ws.request.path).query).get("client_id"),
                                       **({"event": "ready", "upload": services.uploads.issue(ws)}
                                          if state.binary_upload else {})}))
@@ -112,7 +113,7 @@ async def remote(tmp_path, monkeypatch):
 
     real_spawn = asyncio.create_subprocess_exec
     monkeypatch.setattr(remote_ssh.shutil, "which", lambda _: "fixture-ssh")
-    bridge = BinaryHTTPBridge(services.uploads.handle)
+    bridge = BinaryHTTPBridge(services.handle_body_request)
     async with serve(messages, "127.0.0.1", 0, process_request=process,
                      create_connection=bridge.connection_factory, max_size=64 * 1024 * 1024) as server:
         port = server.sockets[0].getsockname()[1]
@@ -218,6 +219,51 @@ async def test_bootstrap_rechecks_contract_before_issuing_local_credentials(remo
     assert response.json()["error"] == error
     assert "token" not in response.json() and ROOT not in response.text
     assert not remote.proxy._api and not remote.proxy._ws
+
+
+async def test_preview_post_requires_api_auth_direct_and_through_remote_origin(remote, monkeypatch):
+    url = "https://site.test/page"
+    card = {"domain": "site.test", "title": "Fixture", "description": "", "image": None}
+    fetched = []
+
+    async def preview(target, *, proxy):
+        fetched.append((target, proxy))
+        return card
+
+    monkeypatch.setattr("nanobot.webui.link_preview.fetch_link_preview", preview)
+    issued = await bootstrap(remote)
+    direct = f"http://127.0.0.1:{remote.port}/api/link-preview"
+    proxy = remote.proxy.origin + "/api/link-preview"
+    for endpoint in [direct, proxy]:
+        denied = await remote.client.post(endpoint, json={"url": url})
+        assert denied.status_code == 401
+    assert not fetched
+    headers = {"Authorization": "Bearer " + issued["api_token"]}
+    assert (await remote.client.post(proxy, content=b"x" * 16385, headers={
+        **headers, "Content-Type": "application/json"})).status_code == 400
+    assert (await remote.client.post(proxy, json={"url": "file:///private"}, headers=headers)).status_code == 400
+    assert not fetched
+    response = await remote.client.post(proxy, json={"url": url}, headers=headers)
+    assert response.status_code == 200 and response.json() == card
+    assert response.headers["cache-control"] == "no-store"
+    assert fetched == [(url, None)]
+    config_path = remote.services.settings.config.path
+
+    def configure_web_proxy(proxy_address):
+        config_path.write_text(json.dumps({
+            "network": {"proxy": proxy_address}, "tools": {"web": {"enable": False, "useProxy": True}},
+        }), encoding="utf-8")
+
+    configure_web_proxy(None)
+    assert (await remote.client.post(proxy, json={"url": url}, headers=headers)).status_code == 422
+    assert fetched == [(url, None)]  # A missing shared proxy never triggers a direct request.
+    configure_web_proxy("http://proxy.test:3128")
+    remote.services.http.config.trusted_proxy_auth = TrustedProxyAuthConfig(
+        trusted_peer_cidrs=["127.0.0.1/32"], assertion_header="X-Verified-User")
+    assert (await remote.client.post(direct, json={"url": url})).status_code == 401
+    response = await remote.client.post(direct, json={"url": url}, headers={"X-Verified-User": "alice"})
+    assert response.status_code == 200 and response.json() == card
+    assert fetched == [(url, None), (url, "http://proxy.test:3128")]
 
 
 async def test_remote_credentials_never_leave_the_backend(remote):
@@ -390,6 +436,7 @@ async def test_signed_media_wrapped_over_http_and_websocket_and_range_preserved(
         "Authorization": "Bearer " + issued["api_token"],
     })
     local = response.json()["text"].split("(")[1][:-1]
+    assert urlsplit(local).fragment == "nb-size=13x7"
     async with connect(issued["ws_url"] + "?token=" + issued["token"], proxy=None) as ws:
         assert json.loads(await ws.recv())["media"] == local
     response = await remote.client.get(remote.proxy.origin + local, headers={"Range": "bytes=0-4"})
@@ -398,6 +445,7 @@ async def test_signed_media_wrapped_over_http_and_websocket_and_range_preserved(
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["content-security-policy"].startswith("sandbox;")
     assert "allow-scripts" not in response.headers["content-security-policy"]
+    assert remote.seen[-1].path == MEDIA
     assert remote.seen[-1].headers["Range"] == "bytes=0-4"
     assert (await remote.client.get(remote.proxy.origin + MEDIA)).status_code == 401
 

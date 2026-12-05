@@ -12,6 +12,8 @@ test("reading preview and theme cards let a custom background through", async ({
   const theme = page.locator(".appearance-theme-card").first();
   const canvas = page.locator("[data-appearance-fixture]");
   await canvas.evaluate(element => element.setAttribute("data-theme-surface", ""));
+  await expect(preview).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(preview).toHaveCSS("border-top-width", "1px");
   await expect(canvas).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await page.evaluate(() => { document.documentElement.dataset.customBackground = ""; });
   await expect(canvas).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
@@ -99,6 +101,10 @@ for (const narrow of [false, true]) {
     await page.getByRole("spinbutton", { name: "自定义字号" }).fill("28");
     await expect(page.locator("[data-reading-preview-content] .markdown-content p").first()).toHaveCSS("font-size", "28px");
     expect(await page.locator("main").evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+    const label = (await page.getByText("语言", { exact: true }).boundingBox())!;
+    const picker = (await page.getByRole("combobox").boundingBox())!;
+    expect(picker.x).toBeGreaterThan(label.x + label.width);
+    expect(Math.abs(picker.y + picker.height / 2 - (label.y + label.height / 2))).toBeLessThan(1);
     const checkbox = page.getByRole("switch", { name: "品牌图标" });
     await checkbox.click();
     await expect(checkbox).toHaveAttribute("aria-checked", "false");
@@ -117,7 +123,7 @@ test("appearance explanations open on demand and follow the selected display mod
     "Theme", "Reading", "Interface", "Activity display",
   ]);
   const explanations = [
-    ["Reading text size", "Adjust messages, code and the composer—not navigation."],
+    ["Reading text size", "Resize text in messages, code and the composer. Navigation stays the same."],
     ["Activity display", "Choose how much detail appears as nanobot works."],
     ["Activity details", "Keep details collapsed by default. Show the latest activity while working."],
     ["Edit preview", "Show changed files and line counts."],
@@ -137,6 +143,8 @@ test("appearance explanations open on demand and follow the selected display mod
   await page.reload();
   await expect(expanded).toHaveAttribute("aria-pressed", "true");
   const activity = page.getByRole("button", { name: "Activity details", exact: true });
+  // The reload can reset the scroll position. Radix dismisses an open hint on ancestor scroll.
+  await activity.scrollIntoViewIfNeeded();
   await activity.focus();
   await expect(page.getByRole("tooltip")).toHaveText("Keep activity details expanded by default.");
   await activity.press("Escape");

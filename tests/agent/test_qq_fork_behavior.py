@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from agent.session_helpers import make_agent_loop
 from nanobot.agent.image_queue import ImageQueue
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.slow_ack import plan_slow_ack
@@ -24,7 +25,7 @@ from nanobot.session.model_selection import SessionModelPreset
 def _loop(tmp_path: Path) -> AgentLoop:
     provider = MagicMock()
     provider.get_default_model.return_value = "test-model"
-    return AgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model")
+    return make_agent_loop(bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model")
 
 
 def test_qq_duplicate_final_requires_an_exact_completed_reply() -> None:

@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
-import { CircleAlert, Loader2, RotateCcw, X } from "lucide-react";
+import { LoadingRing } from "@/components/ui/loading-ring";
+import { CircleAlert, RotateCcw, X } from "@/icons";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
@@ -32,7 +33,7 @@ export function CapabilityInstallNotice({
   return (
     <div className="flex items-start gap-3 rounded-control border border-border/55 bg-muted/22 px-3.5 py-3">
       {installing ? (
-        <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-muted-foreground" aria-hidden />
+        <LoadingRing className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
       ) : (
         <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
       )}
@@ -101,7 +102,7 @@ export function NanobotFeatureInstallDialog({
             disabled={!feature || installing}
             className="h-11 w-full min-w-0 !whitespace-normal px-5 text-center text-[15px] font-semibold"
           >
-            {installing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden /> : null}
+            {installing ? <LoadingRing className="mr-2 h-4 w-4" /> : null}
             {installOnly
               ? tx("settings.nanobotFeatures.installOnlyConfirmAction", "Install support")
               : tx("settings.nanobotFeatures.installConfirmAction", "Install and enable")}
@@ -176,7 +177,7 @@ export function RestartRequiredNotice({
           className="h-8 rounded-full px-2 text-[12px] font-medium text-muted-foreground hover:text-foreground"
         >
           {isRestarting ? (
-            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
+            <LoadingRing className="mr-1.5 h-3.5 w-3.5" />
           ) : (
             <RotateCcw className="mr-1.5 h-3.5 w-3.5" aria-hidden />
           )}
@@ -197,7 +198,7 @@ export function SettingsSectionTitle({ children }: { children: ReactNode }) {
 
 export function SettingsGroup({ children }: { children: ReactNode }) {
   return (
-    <div className="overflow-hidden rounded-panel bg-settings-surface">
+    <div className="settings-group overflow-hidden rounded-panel">
       {children}
     </div>
   );
@@ -251,8 +252,6 @@ export function RestartSettingsFooter({
   pendingRestart,
   disabled = false,
   message,
-  dirtyMessage,
-  pendingMessage,
   onSave,
   onRestart,
   onReset,
@@ -266,8 +265,6 @@ export function RestartSettingsFooter({
   pendingRestart: boolean;
   disabled?: boolean;
   message?: string;
-  dirtyMessage?: string;
-  pendingMessage?: string;
   onSave: () => void;
   onRestart?: () => void;
   onReset?: () => void;
@@ -285,11 +282,11 @@ export function RestartSettingsFooter({
   const statusMessage =
     (saving ? t("settings.actions.saving") : undefined) ?? message ??
     (pendingRestart && !dirty
-      ? pendingMessage ?? tx("settings.status.savedRestartApply", "Saved. Restart to apply changes.")
+      ? tx("settings.status.savedRestartApply", "Saved. Restart to apply changes.")
       : dirty
         ? autoSave
           ? error ? undefined : t("settings.actions.saving")
-          : dirtyMessage ?? t("settings.status.unsaved")
+          : t("settings.status.unsaved")
         : undefined);
   const statusTone = error || disabled ? "danger" : dirty || pendingRestart ? "accent" : undefined;
 
@@ -311,7 +308,7 @@ export function RestartSettingsFooter({
             className="rounded-full"
           >
             {isRestarting ? (
-              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
+              <LoadingRing className="mr-1.5 h-3.5 w-3.5" />
             ) : (
               <RotateCcw className="mr-1.5 h-3.5 w-3.5" aria-hidden />
             )}

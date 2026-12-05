@@ -16,12 +16,13 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, NotRequired, TypedDict, cast
 
 import httpx
 
 from nanobot.config.loader import resolve_config_env_vars
 from nanobot.config.schema import (
+    AgentDefaults,
     Config,
     FallbackCandidate,
     ModelAPIConfig,
@@ -97,10 +98,6 @@ class ModelSettingsOperations:
     oauth_login: SettingsOperation
     oauth_complete: SettingsOperation
     oauth_logout: SettingsOperation
-    apply_image_runtime_change: Callable[
-        [dict[str, Any]],
-        Awaitable[tuple[dict[str, Any], bool]],
-    ]
 
 
 class ModelSettingsPayload(TypedDict):
@@ -521,16 +518,30 @@ def _model_row_payload(
     model_id = _model_id_from_row(row)
     if not model_id:
         return None
+    normalized_row: object = row
+    if spec is not None and spec.name == "aimlapi_gateway" and isinstance(row, dict):
+        row_mapping = cast(dict[str, object], row)
+        info = row_mapping.get("info")
+        if isinstance(info, dict):
+            info_mapping = cast(dict[str, object], info)
+            row_mapping = dict(row_mapping)
+            if _model_context_window(row_mapping) is None:
+                row_mapping["context_window"] = info_mapping.get("contextLength")
+            if _model_positive_int(row_mapping.get("max_output_tokens")) is None:
+                row_mapping["max_output_tokens"] = info_mapping.get("outputMax")
+            if not row_mapping.get("name"):
+                row_mapping["name"] = info_mapping.get("name")
+            normalized_row = row_mapping
     metadata = spec.model_metadata(model_id) if spec is not None else None
-    context_window = _model_context_window(row)
+    context_window = _model_context_window(normalized_row)
     if context_window is None and metadata is not None:
         context_window = metadata.context_window
-    metadata_payload = _model_metadata_payload(row, metadata)
+    metadata_payload = _model_metadata_payload(normalized_row, metadata)
     label: str | None = None
     description: str | None = None
     owned_by: str | None = None
-    if isinstance(row, dict):
-        row_mapping = cast(dict[str, object], row)
+    if isinstance(normalized_row, dict):
+        row_mapping = cast(dict[str, object], normalized_row)
         raw_label = row_mapping.get("display_name") or row_mapping.get("label") or row_mapping.get("name")
         if isinstance(raw_label, str) and raw_label.strip() and raw_label.strip() != model_id:
             label = raw_label.strip()
@@ -562,10 +573,15 @@ def _extract_model_rows(
         return []
     rows: list[ProviderModelRowPayload] = []
     seen: set[str] = set()
+    allowed_types = spec.model_catalog_types if spec is not None else ()
     for raw_row in cast(list[object], raw_rows):
         if not _model_catalog_row_active(raw_row):
             continue
-        row = _model_row_payload(raw_row, spec=spec)
+        if allowed_types and isinstance(raw_row, dict):
+            model_type = cast(dict[str, object], raw_row).get("type")
+            if model_type is not None and model_type not in allowed_types:
+                continue
+        row = _model_row_payload(cast(object, raw_row), spec=spec)
         if row is None or row["id"] in seen:
             continue
         seen.add(row["id"])
@@ -1027,6 +1043,44 @@ def model_api_resolution_payload(config: Config, query: QueryParams) -> dict[str
     return {"provider": provider, "api": api}
 
 
+def _generation_fields(preset: ModelPresetConfig) -> dict[str, Any]:
+    return {
+        "model": preset.model,
+        "max_tokens": preset.max_tokens,
+        "context_window_tokens": preset.context_window_tokens,
+        "temperature": preset.temperature,
+        "supports_images": preset.supports_images,
+        "reasoning_effort": preset.reasoning_effort,
+        "api": preset.api.model_dump(mode="json") if preset.api is not None else None,
+    }
+
+
+def _preset_settings_row(
+    config: Config, preset: ModelPresetConfig, active: str, *, name: str | None = None,
+) -> dict[str, Any]:
+    resolved = config.get_provider_name(preset.model, preset=preset)
+    provider = resolved or preset.provider
+    key = "default" if name is None else name
+    row = {
+        **_generation_fields(preset),
+        "name": key,
+        "label": "Default" if name is None else name,  # Kept for older WebUI clients.
+        "active": active == key,
+        "is_default": name is None,
+        "provider": preset.provider,
+        "resolved_provider": resolved if name is None else provider,
+        "model_options": model_options_capabilities(config, preset),
+        "reasoning_effort_values": reasoning_effort_values_for(provider, preset.model),
+    }
+    if name is not None:
+        row["codex_fast_mode"] = preset.codex_fast_mode
+        row.update({
+            field: request_settings.redact_request_secrets(getattr(preset, field))
+            for field in _PROVIDER_STRUCTURED_FIELDS
+        })
+    return row
+
+
 def model_settings_payload(
     config: Config,
     *,
@@ -1060,88 +1114,22 @@ def model_settings_payload(
             )
         )
 
-    model_presets = [
-        {
-            "name": "default",
-            # Kept on the wire for older WebUI clients. It is no longer a
-            # separate product concept and always mirrors the canonical name.
-            "label": "Default",
-            "active": active_preset_name == "default",
-            "is_default": True,
-            "model": defaults.model,
-            "provider": defaults.provider,
-            "resolved_provider": config.get_provider_name(
-                defaults.model,
-                preset=config.resolve_default_preset(),
-            ),
-            "max_tokens": defaults.max_tokens,
-            "context_window_tokens": defaults.context_window_tokens,
-            "temperature": defaults.temperature,
-            "supports_images": defaults.supports_images,
-            "reasoning_effort": defaults.reasoning_effort,
-            "model_options": model_options_capabilities(config, config.resolve_default_preset()),
-            "api": defaults.api.model_dump(mode="json") if defaults.api is not None else None,
-            "reasoning_effort_values": reasoning_effort_values_for(
-                config.get_provider_name(
-                    defaults.model,
-                    preset=config.resolve_default_preset(),
-                )
-                or defaults.provider,
-                defaults.model,
-            ),
-        }
-    ]
-    for name, preset in config.model_presets.items():
-        resolved_preset_provider = (
-            config.get_provider_name(preset.model, preset=preset) or preset.provider
-        )
-        model_presets.append(
-            {
-                "name": name,
-                "label": name,
-                "active": active_preset_name == name,
-                "is_default": False,
-                "model": preset.model,
-                "provider": preset.provider,
-                "resolved_provider": resolved_preset_provider,
-                "max_tokens": preset.max_tokens,
-                "context_window_tokens": preset.context_window_tokens,
-                "temperature": preset.temperature,
-                "supports_images": preset.supports_images,
-                "reasoning_effort": preset.reasoning_effort,
-                "codex_fast_mode": preset.codex_fast_mode,
-                "model_options": model_options_capabilities(config, preset),
-                "api": preset.api.model_dump(mode="json") if preset.api is not None else None,
-                **{
-                    field: request_settings.redact_request_secrets(getattr(preset, field))
-                    for field in _PROVIDER_STRUCTURED_FIELDS
-                },
-                "reasoning_effort_values": reasoning_effort_values_for(
-                    resolved_preset_provider,
-                    preset.model,
-                ),
-            }
-        )
+    model_presets = [_preset_settings_row(config, config.resolve_default_preset(), active_preset_name)]
+    model_presets.extend(
+        _preset_settings_row(config, preset, active_preset_name, name=name)
+        for name, preset in config.model_presets.items()
+    )
 
     model_call_order, model_call_order_editable = _model_call_order_state(config)
     return {
         "model_api_resolution_supported": True,
         "provider_api_configuration_supported": True,
         "agent": {
-            "model": effective_preset.model,
+            **_generation_fields(effective_preset),
             "provider": selected_provider,
             "resolved_provider": provider_name,
             "has_api_key": bool(provider and provider.api_key),
             "model_preset": active_preset_name,
-            "max_tokens": effective_preset.max_tokens,
-            "context_window_tokens": effective_preset.context_window_tokens,
-            "temperature": effective_preset.temperature,
-            "supports_images": effective_preset.supports_images,
-            "reasoning_effort": effective_preset.reasoning_effort,
-            "api": (
-                effective_preset.api.model_dump(mode="json")
-                if effective_preset.api is not None else None
-            ),
             "timezone": defaults.timezone,
             "tool_hint_max_length": defaults.tool_hint_max_length,
         },
@@ -1194,6 +1182,32 @@ def _preset_with_request_updates(
     return candidate
 
 
+def _update_model_selection(
+    config: Config, target: AgentDefaults | ModelPresetConfig, query: QueryParams, oauth_status: OAuthStatusReader,
+) -> None:
+    previous = (target.model, target.provider)
+    model = query_first(query, "model")
+    if model is not None:
+        if not model.strip():
+            raise WebUISettingsError("model is required")
+        target.model = model.strip()
+    provider = query_first(query, "provider")
+    if provider is not None:
+        if not provider.strip():
+            raise WebUISettingsError("provider is required")
+        _validate_configured_provider(config, provider.strip(), oauth_status)
+        target.provider = provider.strip()
+    window = _parse_positive_int(
+        query_first_alias(query, "context_window_tokens", "contextWindowTokens"), "context_window_tokens",
+    )
+    if window is not None:
+        target.context_window_tokens = window
+    if "api" in query:
+        target.api = _parse_preset_api(config, target.model, target.provider, query)
+    elif previous != (target.model, target.provider):
+        target.api = None
+
+
 def update_agent_model_settings(
     config: Config,
     query: QueryParams,
@@ -1201,57 +1215,16 @@ def update_agent_model_settings(
     oauth_status: OAuthStatusReader,
 ) -> bool:
     defaults = config.agents.defaults
-    changed = False
-    identity_changed = False
+    before = defaults.model_copy()
 
     if "model_preset" in query or "modelPreset" in query:
         preset = (query_first_alias(query, "model_preset", "modelPreset") or "").strip()
         preset_value = None if not preset or preset == "default" else preset
         if preset_value is not None and preset_value not in config.model_presets:
             raise WebUISettingsError("unknown model preset")
-        if defaults.model_preset != preset_value:
-            defaults.model_preset = preset_value
-            changed = True
-
-    model = query_first(query, "model")
-    if model is not None:
-        model = model.strip()
-        if not model:
-            raise WebUISettingsError("model is required")
-        if defaults.model != model:
-            defaults.model = model
-            changed = True
-            identity_changed = True
-
-    provider = query_first(query, "provider")
-    if provider is not None:
-        provider = provider.strip()
-        if not provider:
-            raise WebUISettingsError("provider is required")
-        _validate_configured_provider(config, provider, oauth_status)
-        if defaults.provider != provider:
-            defaults.provider = provider
-            changed = True
-            identity_changed = True
-
-    context_window_tokens = _parse_positive_int(
-        query_first_alias(query, "context_window_tokens", "contextWindowTokens"),
-        "context_window_tokens",
-    )
-    if (
-        context_window_tokens is not None
-        and defaults.context_window_tokens != context_window_tokens
-    ):
-        defaults.context_window_tokens = context_window_tokens
-        changed = True
-    if "api" in query:
-        api = _parse_preset_api(config, defaults.model, defaults.provider, query)
-        if defaults.api != api:
-            defaults.api = api
-            changed = True
-    elif identity_changed:
-        defaults.api = None
-    return changed
+        defaults.model_preset = preset_value
+    _update_model_selection(config, defaults, query, oauth_status)
+    return defaults != before
 
 
 def _parse_preset_api(
@@ -1369,81 +1342,34 @@ def update_model_configuration(
     if has_request_settings:
         resolved_config = resolve_config_env_vars(config)
         previous_provider = resolved_config.get_provider_name(preset=resolved_config.model_presets[name])
-    changed = False
-    identity_changed = False
+    before = preset.model_copy(deep=True)
+    renamed = False
     new_name_value = query_first_alias(query, "new_name", "newName")
     if new_name_value is not None:
         new_name = _model_configuration_name(new_name_value)
-        changed = _rename_model_configuration(config, name, new_name) or changed
+        renamed = _rename_model_configuration(config, name, new_name)
         name = new_name
         preset = config.model_presets[name]
 
-    model = query_first(query, "model")
-    if model is not None:
-        model = model.strip()
-        if not model:
-            raise WebUISettingsError("model is required")
-        if preset.model != model:
-            preset.model = model
-            changed = True
-            identity_changed = True
-
-    provider = query_first(query, "provider")
-    if provider is not None:
-        provider = provider.strip()
-        if not provider:
-            raise WebUISettingsError("provider is required")
-        _validate_configured_provider(config, provider, oauth_status)
-        if preset.provider != provider:
-            preset.provider = provider
-            changed = True
-            identity_changed = True
-
-    context_window_tokens = _parse_positive_int(
-        query_first_alias(query, "context_window_tokens", "contextWindowTokens"),
-        "context_window_tokens",
-    )
-    if (
-        context_window_tokens is not None
-        and preset.context_window_tokens != context_window_tokens
-    ):
-        preset.context_window_tokens = context_window_tokens
-        changed = True
+    _update_model_selection(config, preset, query, oauth_status)
 
     max_tokens = _parse_positive_int(
         query_first_alias(query, "max_tokens", "maxTokens"),
         "max_tokens",
     )
-    if max_tokens is not None and preset.max_tokens != max_tokens:
+    if max_tokens is not None:
         preset.max_tokens = max_tokens
-        changed = True
 
     temperature = _parse_temperature(query_first(query, "temperature"))
-    if temperature is not None and preset.temperature != temperature:
+    if temperature is not None:
         preset.temperature = temperature
-        changed = True
 
     if "reasoning_effort" in query or "reasoningEffort" in query:
-        reasoning_effort = (
-            query_first_alias(query, "reasoning_effort", "reasoningEffort") or ""
-        ).strip() or None
-        if preset.reasoning_effort != reasoning_effort:
-            preset.reasoning_effort = reasoning_effort
-            changed = True
+        preset.reasoning_effort = (query_first_alias(query, "reasoning_effort", "reasoningEffort") or "").strip() or None
     if "supports_images" in query or "supportsImages" in query:
-        supports_images = parse_bool(
+        preset.supports_images = parse_bool(
             query_first_alias(query, "supports_images", "supportsImages") or "", "supports_images",
         )
-        if preset.supports_images != supports_images:
-            preset.supports_images = supports_images
-            changed = True
-    if "api" in query:
-        api = _parse_preset_api(config, preset.model, preset.provider, query)
-        if preset.api != api:
-            preset.api = api
-            changed = True
-    elif identity_changed:
-        preset.api = None
     candidate = preset
     if has_request_settings:
         resolved_config = resolve_config_env_vars(config)
@@ -1452,10 +1378,8 @@ def update_model_configuration(
             provider=resolved_config.get_provider_name(preset=resolved_config.model_presets[name]),
         )
     candidate = _preset_with_request_updates(config, candidate, query)
-    if candidate != preset:
-        config.model_presets[name] = candidate
-        changed = True
-    return changed
+    config.model_presets[name] = candidate
+    return renamed or candidate != before
 
 
 @dataclass(frozen=True)
@@ -1550,16 +1474,7 @@ def migrate_model_configurations(
     if not defaults.model_preset or defaults.model_preset == "default":
         label = _model_configuration_label(primary.model)
         name = _unique_model_configuration_name(config, label)
-        config.model_presets[name] = ModelPresetConfig(
-            model=primary.model,
-            provider=primary.provider,
-            supports_images=primary.supports_images,
-            max_tokens=primary.max_tokens,
-            context_window_tokens=primary.context_window_tokens,
-            temperature=primary.temperature,
-            reasoning_effort=primary.reasoning_effort,
-            api=primary.api,
-        )
+        config.model_presets[name] = primary
         defaults.model_preset = name
         created.append(name)
 
@@ -1570,29 +1485,7 @@ def migrate_model_configurations(
             continue
         label = _model_configuration_label(fallback.model)
         name = _unique_model_configuration_name(config, label)
-        config.model_presets[name] = ModelPresetConfig(
-            model=fallback.model,
-            provider=fallback.provider,
-            supports_images=fallback.supports_images,
-            max_tokens=(
-                fallback.max_tokens if fallback.max_tokens is not None else primary.max_tokens
-            ),
-            context_window_tokens=(
-                fallback.context_window_tokens
-                if fallback.context_window_tokens is not None
-                else primary.context_window_tokens
-            ),
-            temperature=(
-                fallback.temperature
-                if fallback.temperature is not None
-                else primary.temperature
-            ),
-            reasoning_effort=fallback.reasoning_effort,
-            api=fallback.api,
-            extra_headers=fallback.extra_headers,
-            extra_query=fallback.extra_query,
-            extra_body=fallback.extra_body,
-        )
+        config.model_presets[name] = fallback.to_preset(primary)
         fallback_models.append(name)
         created.append(name)
 
@@ -1852,10 +1745,6 @@ class ModelSettingsHandler:
             self._remove_pending_work()
             self._remove_pending_work = None
 
-    def _refresh_runtime_config(self) -> None:
-        if self.settings.refresh_runtime_config is not None:
-            self.settings.refresh_runtime_config()
-
     async def handle(
         self,
         action: str,
@@ -1869,30 +1758,10 @@ class ModelSettingsHandler:
                     lambda: self.settings.oauth_flows.has_pending_work,
                 )
         try:
-            if action == "agent-update":
-                payload = await asyncio.to_thread(
-                    self.settings.mutate,
-                    operations.update_agent,
-                    request.query,
-                )
-                self._refresh_runtime_config()
-                return SettingsRouteResult.success(
-                    payload,
-                    decorate_restart=True,
-                    restart_section="runtime",
-                )
-
-            if action == "model-update":
-                payload = await asyncio.to_thread(
-                    self.settings.mutate,
-                    operations.update_model,
-                    request.query,
-                    rename_model_preset=self.settings.rename_model_preset,
-                )
-                self._refresh_runtime_config()
-                return SettingsRouteResult.success(payload, decorate_restart=True)
-
             mutation = {
+                "agent-update": operations.update_agent,
+                "model-update": operations.update_model,
+                "provider-update": operations.update_provider,
                 "model-create": operations.create_model,
                 "model-delete": operations.delete_model,
                 "models-migrate": operations.migrate_models,
@@ -1904,28 +1773,11 @@ class ModelSettingsHandler:
                     self.settings.mutate,
                     mutation,
                     request.query,
+                    **({"rename_model_preset": self.settings.rename_model_preset} if action == "model-update" else {}),
                 )
-                self._refresh_runtime_config()
+                if self.settings.refresh_runtime_config is not None:
+                    self.settings.refresh_runtime_config()
                 return SettingsRouteResult.success(payload, decorate_restart=True)
-
-            if action == "provider-update":
-                payload = await asyncio.to_thread(
-                    self.settings.mutate,
-                    operations.update_provider,
-                    request.query,
-                )
-                payload, image_restart_cleared = await operations.apply_image_runtime_change(
-                    payload
-                )
-                self._refresh_runtime_config()
-                return SettingsRouteResult.success(
-                    payload,
-                    decorate_restart=True,
-                    restart_section="image",
-                    clear_restart_section=(
-                        "image" if image_restart_cleared else None
-                    ),
-                )
 
             if action == "model-api":
                 payload = await asyncio.to_thread(

@@ -449,7 +449,7 @@ describe("AgentActivityCluster", () => {
     const content = screen.getByTestId("agent-activity-content");
 
     expect(header).toHaveClass("h-7", "gap-1.5", "px-1.5");
-    expect(header.querySelector("svg")).toHaveClass("lucide-activity");
+    expect(header.querySelector("svg")).toHaveAttribute("data-icon", "activity");
     expect(header).toHaveAttribute("aria-expanded", "true");
     expect(view.container.querySelector("[data-contextual-activity-guide]")).toBeInTheDocument();
     expect(content).toHaveClass("ps-6");
@@ -1131,7 +1131,7 @@ describe("AgentActivityCluster", () => {
         />,
       );
       expect(screen.getByRole("img", { name: "Created" }).querySelector("svg"))
-        .toHaveClass("lucide-file-text");
+        .toHaveAttribute("data-icon", "file-text");
       expect(screen.getByLabelText("Created tmp.txt")).toBeInTheDocument();
       expect(screen.queryByRole("img", { name: "Edited" })).not.toBeInTheDocument();
       expect(screen.getByTestId("activity-file-reference")).toHaveTextContent("tmp.txt");
@@ -1170,7 +1170,7 @@ describe("AgentActivityCluster", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
     expect(screen.getByRole("img", { name: "Deleted" }).querySelector("svg"))
-      .toHaveClass("lucide-file-code2");
+      .toHaveAttribute("data-icon", "file-code");
     expect(screen.queryByRole("img", { name: "Edited" })).not.toBeInTheDocument();
   });
 
@@ -1205,7 +1205,7 @@ describe("AgentActivityCluster", () => {
     expect(screen.queryByTestId("agent-activity-content")).not.toBeInTheDocument();
     expect(screen.getByRole("img", { name: "Edited" })).toBeInTheDocument();
     const marker = screen.getByRole("img", { name: "Edited" });
-    expect(marker.querySelector("svg")).toHaveClass("lucide-file-code2");
+    expect(marker.querySelector("svg")).toHaveAttribute("data-icon", "file-code");
     expect(marker.closest('[data-testid="activity-step"]')?.querySelectorAll("svg")).toHaveLength(1);
     expect(screen.getByTestId("activity-file-reference")).toHaveTextContent("src/app.tsx");
     expect(screen.getByText("+12")).toBeInTheDocument();
@@ -1277,6 +1277,28 @@ describe("AgentActivityCluster", () => {
     expect(screen.getByLabelText("Using Blender, --json --background scene.blend")).toBeInTheDocument();
     expect(screen.getByTestId("activity-cli-logo-blender")).toBeInTheDocument();
     expect(screen.queryByText(/run_cli_app/)).not.toBeInTheDocument();
+  });
+
+  it("shows a successful CLI retry without hiding the failed attempt", () => {
+    const call = { name: "run_cli_app", arguments: { name: "github", args: ["status"] } };
+    const read = { name: "read_file", arguments: { path: "README.md" } };
+    const message: UIMessage = {
+      id: "retry", role: "tool", kind: "trace", createdAt: 1, content: "",
+      traces: ['run_cli_app({"name":"github","args":["status"]})', 'read_file({"path":"README.md"})'],
+      toolEvents: [
+        { ...call, call_id: "first", phase: "error" },
+        { ...read, call_id: "read", phase: "end" },
+        { ...call, call_id: "retry", phase: "start" },
+        { ...call, call_id: "retry", phase: "end" },
+      ],
+    };
+    render(<AgentActivityCluster messages={[message]} isTurnStreaming hasBodyBelow={false} />);
+
+    expect(screen.getByTestId("activity-line")).toHaveAttribute("aria-label", "Used GitHub, status");
+    openLiveActivity();
+    expect(screen.getAllByTestId("activity-line").map((row) => row.getAttribute("aria-label") ?? row.textContent)).toEqual([
+      "Could not use GitHub, status", "Read file README.md", "Used GitHub, status",
+    ]);
   });
 
   it("keeps CLI rows in chronological trace order", () => {
@@ -1469,7 +1491,6 @@ describe("AgentActivityCluster", () => {
     expect(screen.queryByText(/signed-secret|secret1234|url-secret/)).not.toBeInTheDocument();
     expect(screen.getByLabelText("Searched the web, release notes access_token=<redacted>")).toBeInTheDocument();
     expect(screen.getByText("Release <redacted>")).toBeInTheDocument();
-    expect(screen.getByText("Release <redacted>").closest("a")).toHaveClass("text-content-link", "hover:text-content-link-hover");
     expect(screen.getByText("Release <redacted>").closest("a")).toHaveAttribute(
       "href",
       "https://example.com/release",
@@ -2050,7 +2071,7 @@ describe("AgentActivityCluster", () => {
       />,
     );
 
-    expect(screen.getByText("Preparing file edit…")).toBeInTheDocument();
+    expect(screen.getByText("Preparing file edit")).toBeInTheDocument();
   });
 
   it("shows the reason when a file edit fails", () => {
@@ -2122,7 +2143,7 @@ describe("AgentActivityCluster", () => {
     expect(screen.queryByText(/\[Errno 13\]/)).not.toBeInTheDocument();
   });
 
-  it("keeps repeated edits for the same path as separate actions", () => {
+  it("shows the net patch for repeated edits, including a failed attempt", () => {
     localStorage.setItem(
       "nanobot-webui.settings-preferences",
       JSON.stringify({ fileEditDisplayMode: "diff" }),
@@ -2174,6 +2195,10 @@ describe("AgentActivityCluster", () => {
                 deleted: 6,
                 approximate: false,
                 status: "done",
+                turn_diff: { added: 2, deleted: 1, diff: unifiedFileDiff([
+                  "--- minecraft-fps/index.html", "+++ minecraft-fps/index.html",
+                  "@@ -1,1 +1,2 @@", "-const fps = 30;", "+const fps = 60;", "+start();",
+                ]) },
                 diff: unifiedFileDiff([
                   "--- minecraft-fps/index.html",
                   "+++ minecraft-fps/index.html",
@@ -2193,22 +2218,10 @@ describe("AgentActivityCluster", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-      const fileRefs = screen.getAllByTestId("activity-file-reference");
-      expect(fileRefs).toHaveLength(3);
-      expect(fileRefs.every((ref) => ref.textContent?.includes("minecraft-fps/index.html"))).toBe(true);
-      const failedRow = screen.getByRole("img", { name: "Could not edit" }).closest(
-        '[data-testid="activity-step"]',
-      );
-      expect(failedRow).toBeInTheDocument();
-      expect(failedRow).not.toHaveAttribute("title");
-      expect(screen.queryByText("patch failed")).not.toBeInTheDocument();
-      expect(screen.getAllByTestId("file-edit-diff")).toHaveLength(2);
-      expect(screen.getByText("<canvas />")).toBeInTheDocument();
-      expect(screen.getByText("const fps = 60;")).toBeInTheDocument();
-      expect(screen.getAllByText("+2").length).toBeGreaterThan(0);
-      expect(screen.getAllByText("-1").length).toBeGreaterThan(0);
-      expect(screen.getAllByText("+6").length).toBeGreaterThan(0);
-      expect(screen.getAllByText("-6").length).toBeGreaterThan(0);
+      expect(screen.getByTestId("activity-file-reference")).toHaveTextContent("minecraft-fps/index.html");
+      expect(screen.getByTestId("file-edit-diff")).toHaveTextContent("const fps = 60;");
+      expect(screen.getByTestId("activity-diff-pair")).toHaveTextContent("+2-1");
+      expect(screen.queryByRole("button", { name: /View details/i })).not.toBeInTheDocument();
     } finally {
       localStorage.removeItem("nanobot-webui.settings-preferences");
     }
@@ -2254,9 +2267,9 @@ describe("AgentActivityCluster", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
 
-    expect(screen.getByRole("img", { name: "Edited" })).toBeInTheDocument();
+    expect(screen.getByTestId("activity-file-reference")).toHaveTextContent("src/app.tsx");
     expect(screen.getByRole("img", { name: "Could not edit" })).toBeInTheDocument();
-    expect(screen.getAllByTestId("activity-file-reference")).toHaveLength(2);
+    expect(screen.getByTestId("activity-diff-pair")).toHaveTextContent("+1-0");
   });
 
   it("keeps tool event embeds out of the flat activity list", () => {

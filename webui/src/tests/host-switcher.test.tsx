@@ -88,7 +88,7 @@ describe("host switcher", () => {
   });
 
   it("keeps remote sidebar identity and connection status separate from pending or failed switches", async () => {
-    const value = { kind: "embedded" as const, name: "Team server", hostname: "team-host", pendingName: "Another server", open: vi.fn() };
+    const value = { kind: "embedded" as const, name: "Team server", hostname: "team-host", pendingName: "Another server", open: vi.fn(), manage: vi.fn() };
     const view = render(<HostNavigationContext.Provider value={value}><HostSwitcher /></HostNavigationContext.Provider>);
     const trigger = screen.getByRole("button", { name: "Switch host" });
     expect(within(trigger).getByText("Team server", { exact: true })).toBeVisible();
@@ -106,7 +106,7 @@ describe("host switcher", () => {
 
   it.each([6, 10, 20])("searches %i saved hosts, with management outside the scroll area", async (count) => {
     await openMenu(picker(count));
-    const input = screen.getByRole("textbox", { name: "Search hosts…" });
+    const input = screen.getByRole("textbox", { name: "Search hosts" });
     await waitFor(() => expect(input).toHaveFocus());
     const group = screen.getByRole("group", { name: "Switch host" });
     expect(within(group).getAllByRole("menuitem")).toHaveLength(count + 1);

@@ -3,6 +3,7 @@
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -23,6 +24,16 @@ _CURRENT_MESSAGE_SENDS: ContextVar[dict[tuple[str, str], list[str]] | None] = Co
 )
 
 
+@dataclass(slots=True)
+class MessageReplyReceipt:
+    target: tuple[str, str] | None
+    input_ids: tuple[str, ...]
+    delivered: bool = False
+
+
+_CURRENT_REPLY: ContextVar[MessageReplyReceipt | None] = ContextVar("message_reply", default=None)
+
+
 @contextmanager
 def capture_message_deliveries() -> Generator[dict[tuple[str, str], list[str]], None, None]:
     """Record queued MessageTool content per target within one agent run."""
@@ -32,6 +43,29 @@ def capture_message_deliveries() -> Generator[dict[tuple[str, str], list[str]], 
         yield sends
     finally:
         _CURRENT_MESSAGE_SENDS.reset(token)
+
+
+@contextmanager
+def capture_message_reply(
+    target: tuple[str, str] | None, input_ids: tuple[str, ...],
+) -> Generator[MessageReplyReceipt, None, None]:
+    """Scope successful reply sends to the tool batch answering these inputs."""
+    receipt = MessageReplyReceipt(target, input_ids)
+    token = _CURRENT_REPLY.set(receipt)
+    try:
+        yield receipt
+    finally:
+        _CURRENT_REPLY.reset(token)
+
+
+def _same_reply_target(target: tuple[str, str] | None, channel: str, chat_id: str) -> bool:
+    """Match a reply target after QQ's outbound prefix is removed."""
+    if target is None:
+        return False
+    target_channel, target_chat = target
+    if channel == "qq" and target_channel == "qq":
+        return target_chat.removeprefix("qq:") == chat_id.removeprefix("qq:")
+    return target == (channel, chat_id)
 
 
 def duplicate_final_should_suppress(
@@ -258,6 +292,9 @@ class MessageTool(Tool):
                 return ToolResult.error(f"Error: media path is not allowed: {str(e)}")
 
         metadata = dict(default_metadata) if same_target else {}
+        receipt = _CURRENT_REPLY.get()
+        if receipt is not None and _same_reply_target(receipt.target, channel, chat_id):
+            metadata["response_input_ids"] = list(receipt.input_ids)
         if message_id:
             metadata["message_id"] = message_id
         if media or not same_target:
@@ -287,6 +324,8 @@ class MessageTool(Tool):
             sends = _CURRENT_MESSAGE_SENDS.get()
             if sends is not None:
                 sends.setdefault((channel, chat_id), []).append(content)
+            if receipt is not None and _same_reply_target(receipt.target, channel, chat_id):
+                receipt.delivered = True
             media_info = f" with {len(media)} attachments" if media else ""
             button_info = (
                 f" with {sum(len(row) for row in button_rows)} button(s)"

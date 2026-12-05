@@ -1,4 +1,4 @@
-import { Globe2 } from "lucide-react";
+import { Globe2 } from "@/icons";
 import { useMemo } from "react";
 
 import { ActivityStep, type ActivityStepTone } from "@/components/thread/activity/ActivityStep";
@@ -33,7 +33,7 @@ export function WebActivityRow({
           target="_blank"
           rel="noreferrer noopener"
           aria-label={`${title}, ${displayUrl}`}
-          className="flex min-w-0 items-center gap-2 overflow-hidden text-content-link hover:text-content-link-hover"
+          className="flex min-w-0 items-center gap-2 overflow-hidden text-content-link hover:text-[var(--web-activity-link-hover)]"
         >
           <span className="min-w-0 truncate font-medium">{title}</span>
           <span

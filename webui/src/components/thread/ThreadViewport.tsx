@@ -9,9 +9,10 @@ import {
   useRef,
   useState,
 } from "react";
-import { ArrowDown } from "lucide-react";
+import { ArrowDown } from "@/icons";
 import { useTranslation } from "react-i18next";
 
+import { useMessageEditing } from "@/components/thread/MessageEditing";
 import { PromptRail } from "@/components/thread/PromptRail";
 import { matchHistoryRow, type HistoryRowIdentity } from "@/components/thread/history-row-identity";
 import { SubagentThreadMessages } from "@/components/thread/SubagentTaskResults";
@@ -30,6 +31,7 @@ import {
   findPromptElement,
   promptTop,
 } from "@/components/thread/promptNavigation";
+import { useLiquidGlass } from "@/lib/liquid-glass";
 import { cn } from "@/lib/utils";
 import type { PromptHistoryNavigation } from "@/hooks/usePromptHistory";
 import type { CliAppInfo, McpPresetInfo, RetryStatus, SlashCommand, UIMessage } from "@/lib/types";
@@ -48,6 +50,7 @@ interface ThreadViewportProps {
   runStartedAt?: number | null;
   retryStatus?: RetryStatus | null;
   composer?: ReactNode;
+  toastViewport?: ReactNode;
   onComposerLayoutChange?: () => void;
   navigationFrame?: HTMLElement | null;
   emptyState?: ReactNode;
@@ -277,6 +280,7 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
   runStartedAt = null,
   retryStatus = null,
   composer,
+  toastViewport,
   onComposerLayoutChange,
   navigationFrame,
   emptyState,
@@ -329,6 +333,7 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
   const composerLayoutChangeRef = useRef(onComposerLayoutChange);
   composerLayoutChangeRef.current = onComposerLayoutChange;
   const bottomRef = useRef<HTMLDivElement>(null);
+  const promptSpaceRef = useRef<HTMLDivElement>(null);
   const endGapRef = useRef<HTMLDivElement>(null);
   const anchoredTurnIdRef = useRef<string | null>(null);
   const anchoredPromptIdRef = useRef<string | null>(null);
@@ -436,23 +441,15 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
           : 0;
         const anchor = anchoredPromptIdRef.current
           ? findPromptElement(scrollEl, anchoredPromptIdRef.current) : null;
-        const content = messageContentRef.current;
-        if (content) {
-          // Reserve space in the content itself so layout maintains the minimum
-          // height even when a waiting indicator is replaced by a shorter reply.
-          if (anchor) {
-            const anchorOffset = anchor.getBoundingClientRect().top - content.getBoundingClientRect().top;
-            const fadeGap = endGapRef.current?.getBoundingClientRect().height ?? 0;
-            const height = Math.ceil(Math.max(0, anchorOffset + scrollEl.clientHeight - submittedPromptInset(scrollEl, anchor) - fadeGap - 1));
-            content.style.minHeight = `${height}px`;
-          } else {
-            content.style.removeProperty("min-height");
-          }
+        const submittedTop = anchor
+          ? Math.ceil(promptTop(scrollEl, anchor) - submittedPromptInset(scrollEl, anchor)) : null;
+        // Reserve a live scrollport below the prompt, outside the observed transcript.
+        // This keeps resize from clamping scrollTop or feeding back into ResizeObserver.
+        if (promptSpaceRef.current) {
+          promptSpaceRef.current.style.height = submittedTop === null ? "" : `calc(100% + ${submittedTop}px)`;
         }
-        const prompt = promptId ? findPromptElement(scrollEl, promptId) : null;
-        const targetTop = prompt
-          ? promptTop(scrollEl, prompt) - (submitted ? submittedPromptInset(scrollEl, prompt) : promptTopInset(scrollEl))
-          : null;
+        const prompt = !submitted && promptId ? findPromptElement(scrollEl, promptId) : null;
+        const targetTop = submitted ? submittedTop : prompt && promptTop(scrollEl, prompt) - promptTopInset(scrollEl);
         const scrollHeight = scrollEl.scrollHeight;
         const clientHeight = scrollEl.clientHeight;
         const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
@@ -463,7 +460,7 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
           maxScrollTop,
           composerHeight,
           promptTop: targetTop !== null
-            ? Math.min(maxScrollTop, Math.max(0, submitted ? Math.ceil(targetTop) : targetTop))
+            ? Math.min(maxScrollTop, Math.max(0, targetTop))
             : null,
         };
       },
@@ -494,7 +491,8 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
       },
     });
   }
-  const hasMessages = messages.length > 0;
+  const editing = useMessageEditing(messagesKey);
+  const hasMessages = messages.length > 0 || !!editing?.message;
   const hasThreadLayout = hasMessages || initialLoading;
   useLayoutEffect(() => {
     scrollRef.current = hasMessages
@@ -803,7 +801,7 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
     anchoredPromptIdRef.current = null;
     openingMessagesRef.current = null;
     finishOpeningAfterLayoutRef.current = false;
-    messageContentRef.current?.style.removeProperty("min-height");
+    promptSpaceRef.current?.style.removeProperty("height");
     threadMotionRef.current?.reset();
     setNavigatingToBottom(false);
     setShowHistoryExhausted(false);
@@ -998,8 +996,6 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
     if (content) observer?.observe(content);
     if (contentRegion) observer?.observe(contentRegion);
     if (messageContent) observer?.observe(messageContent);
-    // The reserved min-height can hide reflow inside a short transcript.
-    if (messageContent?.firstElementChild) observer?.observe(messageContent.firstElementChild);
     if (endGapRef.current) observer?.observe(endGapRef.current);
     if (composerDock) observer?.observe(composerDock);
     window.addEventListener("resize", invalidateGeometry);
@@ -1267,6 +1263,7 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
 
   return (
     <div className="thread-viewport relative flex min-h-0 flex-1 overflow-hidden">
+      {toastViewport}
       <div
         ref={viewportFrameRef}
         className={cn(
@@ -1286,6 +1283,7 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
           ref={contentRef}
           data-testid={!hasThreadLayout ? "thread-welcome-layout" : undefined}
           data-layout={hasComposer ? (hasThreadLayout ? "thread" : "hero") : "external"}
+          data-inline-composer={hasComposer && hasThreadLayout ? "true" : undefined}
           className={cn(
             "thread-layout mx-auto grid min-h-full w-full",
             hasThreadLayout
@@ -1297,8 +1295,10 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
             <div
               ref={setMessageRegion}
               data-testid="thread-message-region"
+              style={hasComposer && hasThreadLayout && composerDockHeight > 0 ? { scrollPaddingBottom: composerDockHeight + 16 } : undefined}
               className={cn(
-                "thread-message-viewport thread-viewport-scrollbar row-start-1 flex min-h-0 min-w-0 flex-col",
+                "thread-message-viewport thread-viewport-scrollbar relative col-start-1 row-start-1 flex min-h-0 min-w-0 flex-col",
+                hasComposer && hasThreadLayout && "row-span-2",
                 "scroll-auto justify-start overflow-x-hidden overscroll-y-none pb-0 scroll-pt-12",
                 "[overflow-anchor:none] [scrollbar-width:none]",
                 "[&::-webkit-scrollbar]:hidden",
@@ -1309,6 +1309,8 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
                 <DiffViewportContext.Provider value={diffViewport}>
                 <DiagramScope identity={conversationKey}>
                 <SubagentThreadMessages
+                  editScope={messagesKey}
+                  historyComplete={historyExhausted && !historyWindow?.hasMoreAfter}
                   historyRows={historyRows}
                   key={messagesKey}
                   messages={visibleMessages}
@@ -1338,7 +1340,13 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
                 </DiagramScope>
                 </DiffViewportContext.Provider>
               </div>
-              <div ref={endGapRef} aria-hidden className="thread-message-end-gap shrink-0" />
+              <div ref={promptSpaceRef} aria-hidden className="pointer-events-none absolute start-0 top-0 w-px" />
+              <div
+                ref={endGapRef}
+                aria-hidden
+                className="thread-message-end-gap shrink-0"
+                style={hasComposer && hasThreadLayout && composerDockHeight > 0 ? { height: composerDockHeight + 16 } : undefined}
+              />
               <div ref={bottomRef} aria-hidden className="h-px shrink-0" />
             </div>
           ) : (
@@ -1368,20 +1376,20 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
                 }
               }}
               className={cn(
-                "row-start-2 z-10 w-full",
-                hasThreadLayout ? "thread-composer-dock relative" : "relative self-center",
+                "col-start-1 row-start-2 z-10 w-full",
+                hasThreadLayout ? "thread-composer-dock pointer-events-none relative" : "relative self-center",
               )}
             >
               <div
                 className={cn(
                   hasThreadLayout
-                    ? "px-3 pb-[calc(0.5rem+env(safe-area-inset-bottom))] sm:px-4 sm:pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
+                    ? "px-3 pb-[calc(0.25rem+env(safe-area-inset-bottom))] sm:px-4 sm:pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
                     : "",
                 )}
               >
                 <div
                   data-testid="thread-composer-motion"
-                  className="mx-auto w-full max-w-[58rem]"
+                  className="pointer-events-auto mx-auto w-full max-w-[58rem]"
                 >
                   {composer}
                 </div>
@@ -1415,31 +1423,52 @@ export const ThreadViewport = forwardRef<ThreadViewportHandle, ThreadViewportPro
       ) : null}
 
       {showScrollToBottomButton && (historyWindow || (contentBelowViewport && !navigatingToBottom)) && (
-        <div
-          className="absolute left-1/2 z-20 -translate-x-1/2"
-          style={{ bottom: scrollButtonBottom }}
-        >
-          <Button
-            variant="outline"
-            size="icon"
-            onClick={() => {
-              navigation?.latest();
-              if (historyWindow) {
-                pendingConversationScrollRef.current = true;
-                setVisibleMessageCount(INITIAL_HISTORY_WINDOW);
-              } else scrollToBottom(true, { force: true });
-            }}
-            className={cn(
-              "h-8 w-8 rounded-full",
-              "bg-background/90 backdrop-blur",
-              "animate-in fade-in-0 zoom-in-95",
-            )}
-            aria-label={t("thread.scrollToBottom")}
-          >
-            <ArrowDown className="h-4 w-4" />
-          </Button>
-        </div>
+        <ScrollToBottomGlassButton
+          bottom={scrollButtonBottom}
+          label={t("thread.scrollToBottom")}
+          onClick={() => {
+            navigation?.latest();
+            if (historyWindow) {
+              pendingConversationScrollRef.current = true;
+              setVisibleMessageCount(INITIAL_HISTORY_WINDOW);
+            } else scrollToBottom(true, { force: true });
+          }}
+        />
       )}
     </div>
   );
 });
+
+function ScrollToBottomGlassButton({
+  bottom,
+  label,
+  onClick,
+}: {
+  bottom: number;
+  label: string;
+  onClick: () => void;
+}) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  useLiquidGlass(buttonRef, { rim: "along", refract: true });
+  return (
+    <div
+      className="absolute left-1/2 z-20 mb-[var(--pane-composer-overlap,0px)] -translate-x-1/2"
+      style={{ bottom }}
+    >
+      <Button
+        ref={buttonRef}
+        variant="ghost"
+        size="icon"
+        onClick={onClick}
+        className={cn(
+          "liquid-glass-capsule h-9 w-9 rounded-full text-foreground/80",
+          "transition-transform duration-150 hover:scale-[1.04] hover:text-foreground active:scale-[0.96]",
+          "animate-in fade-in-0 zoom-in-95 motion-reduce:transition-none",
+        )}
+        aria-label={label}
+      >
+        <ArrowDown className="h-4 w-4" />
+      </Button>
+    </div>
+  );
+}

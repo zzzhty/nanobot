@@ -1,11 +1,11 @@
 import asyncio
 import json
 import re
-import shutil
 import signal
 import sys
 import urllib.error
 from contextlib import contextmanager, nullcontext, suppress
+from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,15 +21,17 @@ from nanobot.agent.tools.mcp_metadata import MCPRuntimeSnapshot
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.agent.turn_delivery import TurnDeliveryFactory
 from nanobot.bus.events import InboundMessage, OutboundMessage
+from nanobot.bus.outbound_events import TurnFailureNotice
 from nanobot.bus.queue import MessageBus
 from nanobot.cli import commands as cli_commands
 from nanobot.cli import gateway_runtime as cli_gateway_runtime
 from nanobot.cli import provider as provider_commands
-from nanobot.cli import terminal as cli_terminal
+from nanobot.cli import tty as cli_tty
 from nanobot.cli import webui as cli_webui
 from nanobot.cli import webui_support as cli_webui_support
 from nanobot.cli.commands import app
-from nanobot.config.schema import Config
+from nanobot.config.live_settings import SettingsStore
+from nanobot.config.schema import AgentDefaults, Config
 from nanobot.cron.service import CronJobSkippedError
 from nanobot.cron.session_turns import CRON_DEFER_UNTIL_IDLE_META, CRON_TRIGGER_META
 from nanobot.cron.types import CronJob, CronPayload, CronRunResult
@@ -103,12 +105,18 @@ class _GatewayAgentContractStub:
     tools = ToolRegistry()
     subagents = MagicMock(spec=SubagentManager)
 
+    @cached_property
+    def settings_store(self) -> SettingsStore:
+        return SettingsStore.from_defaults(AgentDefaults())
+
     @contextmanager
     def maintenance(self):
         yield
 
     async def discard_session(self, _session_key: str) -> None:
         pass
+
+    enqueue_if_idle = AsyncMock()
 
     @staticmethod
     def mcp_runtime_status() -> dict[str, str]:
@@ -122,7 +130,7 @@ class _GatewayAgentContractStub:
     def pending_local_trigger_ids_for_session(_session_key: str) -> set[str]:
         return set()
 
-    async def submit_local_trigger_turn(
+    async def submit_automation_turn(
         self,
         _msg: InboundMessage,
     ) -> OutboundMessage | None:
@@ -263,8 +271,8 @@ def test_interactive_tty_mode_restores_line_input(monkeypatch) -> None:
         attrs[3] &= ~(termios.ISIG | termios.ICANON | termios.ECHO)
         termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
 
-        monkeypatch.setattr(cli_terminal.sys, "stdin", _Stdin())
-        cli_terminal._ensure_interactive_tty_mode()
+        monkeypatch.setattr(sys, "stdin", _Stdin())
+        cli_tty.ensure_interactive_tty_mode()
 
         restored = termios.tcgetattr(slave_fd)
         assert restored[0] & termios.ICRNL
@@ -284,8 +292,8 @@ def test_webui_restores_tty_before_loading_config(monkeypatch, tmp_path: Path) -
     original_resolve = cli_webui._resolve_webui_config_path
 
     monkeypatch.setattr(
-        cli_terminal,
-        "_ensure_interactive_tty_mode",
+        cli_webui,
+        "ensure_interactive_tty_mode",
         lambda: calls.append("tty"),
     )
     monkeypatch.setattr(
@@ -320,38 +328,12 @@ def test_disabled_dream_cursor_only_advances_when_behind(tmp_path) -> None:
 
 
 @pytest.fixture
-def mock_paths():
-    """Mock config/workspace paths for test isolation."""
-    from importlib import import_module
-
-    import_module("nanobot.channels.validation")
-    with patch("nanobot.config.loader.get_config_path") as mock_cp, \
-         patch("nanobot.config.loader.save_config") as mock_sc, \
-         patch("nanobot.config.loader.load_config") as mock_lc, \
-         patch("nanobot.cli.commands.get_workspace_path") as mock_ws:
-        base_dir = Path("./test_onboard_data")
-        if base_dir.exists():
-            shutil.rmtree(base_dir)
-        base_dir.mkdir()
-
-        config_file = base_dir / "config.json"
-        workspace_dir = base_dir / "workspace"
-
-        mock_cp.return_value = config_file
-        mock_ws.return_value = workspace_dir
-        mock_lc.side_effect = lambda _config_path=None: Config()
-
-        def _save_config(config: Config, config_path: Path | None = None):
-            target = config_path or config_file
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(json.dumps(config.model_dump(by_alias=True)), encoding="utf-8")
-
-        mock_sc.side_effect = _save_config
-
+def mock_paths(tmp_path, monkeypatch):
+    config_file = tmp_path / "config.json"
+    workspace_dir = tmp_path / "workspace"
+    monkeypatch.setattr("nanobot.config.loader.get_config_path", lambda: config_file)
+    with patch("nanobot.cli.commands.get_workspace_path", return_value=workspace_dir) as mock_ws:
         yield config_file, workspace_dir, mock_ws
-
-        if base_dir.exists():
-            shutil.rmtree(base_dir)
 
 
 def test_onboard_fresh_install(mock_paths):
@@ -370,41 +352,33 @@ def test_onboard_fresh_install(mock_paths):
     assert mock_ws.call_args.args == (expected_workspace,)
 
 
-def test_onboard_existing_config_refresh(mock_paths):
+@pytest.mark.parametrize("interactive", [True, False])
+def test_onboard_existing_config_refresh(mock_paths, interactive):
     config_file, workspace_dir, _ = mock_paths
-    config_file.write_text('{"existing": true}')
+    config_file.write_text('{"gateway": {"port": 18888}}', encoding="utf-8")
 
-    result = runner.invoke(app, ["onboard"], input="n\n")
+    result = runner.invoke(
+        app, ["onboard"] if interactive else ["onboard", "--refresh"], input="n\n" if interactive else None,
+    )
 
     assert result.exit_code == 0
-    assert "Config already exists" in result.stdout
+    assert ("Config already exists" in result.stdout) is interactive
     assert "existing values preserved" in result.stdout
-    assert workspace_dir.exists()
-    assert (workspace_dir / "AGENTS.md").exists()
-
-
-def test_onboard_existing_config_refresh_non_interactive(mock_paths):
-    config_file, workspace_dir, _ = mock_paths
-    config_file.write_text('{"existing": true}')
-
-    result = runner.invoke(app, ["onboard", "--refresh"])
-
-    assert result.exit_code == 0
-    assert "Config already exists" not in result.stdout
-    assert "existing values preserved" in result.stdout
+    assert json.loads(config_file.read_text(encoding="utf-8"))["gateway"]["port"] == 18888
     assert workspace_dir.exists()
     assert (workspace_dir / "AGENTS.md").exists()
 
 
 def test_onboard_existing_config_overwrite(mock_paths):
     config_file, workspace_dir, _ = mock_paths
-    config_file.write_text('{"existing": true}')
+    config_file.write_text('{"tools": {"restrictToWorkspace": false}}', encoding="utf-8")
 
     result = runner.invoke(app, ["onboard"], input="y\n")
 
     assert result.exit_code == 0
     assert "Config already exists" in result.stdout
     assert "Config reset to defaults" in result.stdout
+    assert json.loads(config_file.read_text(encoding="utf-8"))["tools"]["restrictToWorkspace"] is True
     assert workspace_dir.exists()
 
 
@@ -1569,7 +1543,6 @@ def mock_agent_runtime(tmp_path):
          patch("nanobot.cron.service.CronService"), \
          patch("nanobot.cli.agent.AgentLoop.from_config") as mock_from_config:
         agent_loop = MagicMock()
-        agent_loop.channels_config = None
         agent_loop.process_direct = AsyncMock(
             return_value=OutboundMessage(channel="cli", chat_id="direct", content="mock-response"),
         )
@@ -1606,6 +1579,39 @@ def test_agent_rejects_unknown_tui_theme(mock_agent_runtime):
     mock_agent_runtime["from_config"].assert_not_called()
 
 
+@pytest.mark.parametrize(("kind", "error_kind", "notice"), [
+    ("model", "empty_final_response", "The model didn't return a final answer. Please try again."),
+    ("model", "empty_final_response_length", "The model reached its output limit before returning a final answer."),
+    ("model", "billing", "The model provider has no quota available. Check the provider account's billing and try again."),
+    ("model", "server", "The model request failed. Check the provider configuration or service status and try again."),
+    ("tool", None, "A tool failed before the request could be completed."),
+])
+def test_one_shot_agent_reports_turn_failure_as_a_notice(mock_agent_runtime, kind, error_kind, notice):
+    from nanobot.bus.outbound_events import TurnFailureNotice
+
+    async def fail_after_output(*args, on_stream, on_stream_end, **kwargs):
+        await on_stream("Partial answer")
+        await on_stream_end()
+        return OutboundMessage(channel="cli", chat_id="direct", content="",
+                               event=TurnFailureNotice(failure_kind=kind, failure_error_kind=error_kind))
+
+    mock_agent_runtime["agent_loop"].process_direct.side_effect = fail_after_output
+    result = runner.invoke(app, ["agent", "-m", "hello", "--no-markdown"])
+    assert "Partial answer" in result.output
+    assert result.exit_code == (1 if kind == "model" else 0), result.output
+    assert " ".join(result.output.split()).count(notice) == 1
+    mock_agent_runtime["print_response"].assert_not_called()
+
+
+def test_one_shot_agent_reports_internal_exception_without_diagnostics(mock_agent_runtime):
+    mock_agent_runtime["agent_loop"].process_direct.side_effect = RuntimeError("private diagnostic details")
+    result = runner.invoke(app, ["agent", "-m", "hello"])
+    assert result.exit_code == 1
+    assert "An internal error prevented nanobot from completing the request." in result.output
+    assert "private diagnostic details" not in result.output
+    mock_agent_runtime["print_response"].assert_not_called()
+
+
 def test_agent_uses_default_config_when_no_workspace_or_config_flags(mock_agent_runtime):
     result = runner.invoke(app, ["agent", "-m", "hello"])
 
@@ -1628,7 +1634,6 @@ def test_one_shot_agent_renders_structured_tool_hints(mock_agent_runtime, enable
     config.channels.send_tool_hints = enabled
     config.channels.send_progress = False
     config.agents.defaults.tool_hint_max_length = 20
-    mock_agent_runtime["agent_loop"].channels_config = config.channels
     events = [{
         "phase": "start", "call_id": "search-1", "name": "web_search",
         "arguments": {"query": "abcdefghijklmnopqrstuvwxyz"},
@@ -2070,9 +2075,15 @@ def _patch_cli_command_runtime(
         monkeypatch.setattr("nanobot.config.paths.get_cron_dir", get_cron_dir)
 
 
+@pytest.mark.parametrize(("notice", "expected_error"), [
+    (None, None),
+    (TurnFailureNotice("model", "empty_final_response_length"), "empty_final_response_length"),
+])
 def test_heartbeat_empty_response_is_not_evaluated(
-    monkeypatch, tmp_path: Path,
+    monkeypatch, tmp_path: Path, notice: TurnFailureNotice | None, expected_error: str | None,
 ) -> None:
+    from nanobot.cron.service import CronService
+
     config_file = _write_instance_config(tmp_path)
     config = Config()
     config.agents.defaults.workspace = str(tmp_path / "workspace")
@@ -2086,25 +2097,27 @@ def test_heartbeat_empty_response_is_not_evaluated(
     provider = _fake_provider()
     bus = MagicMock()
     bus.publish_outbound = AsyncMock()
-    seen: dict[str, object] = {}
+    direct = AsyncMock(return_value=OutboundMessage(channel="telegram", chat_id="u1", content="", event=notice))
 
     class _FakeSessionManager(_EmptyGatewaySessionManager):
         def __init__(self, _workspace: Path) -> None:
             pass
 
-        def list_sessions(self) -> list[dict[str, str]]:
-            return [{"key": "telegram:u1"}]
+        @property
+        def state(self):
+            state = super().state
+            state.list_sessions.return_value = [{"key": "telegram:u1"}]
+            state.read = AsyncMock(return_value=SimpleNamespace(generation="generation"))
+            return state
 
-    class _FakeCron:
-        def __init__(self, _store_path: Path, *, admission=None) -> None:
-            self.on_job = None
-            seen["cron"] = self
+    class _TestCron(CronService):
+        def register_system_job(self, job: CronJob) -> CronJob:
+            registered = super().register_system_job(job)
+            if job.id == "heartbeat":
+                raise _StopGatewayError("stop")
+            return registered
 
-        def status(self) -> dict[str, int]:
-            return {"jobs": 0}
-
-        def register_system_job(self, _job: CronJob) -> None:
-            raise _StopGatewayError("stop")
+    cron = _TestCron(tmp_path / "cron" / "jobs.json")
 
     class _FakeAgentLoop(_GatewayAgentContractStub):
         @classmethod
@@ -2117,8 +2130,7 @@ def test_heartbeat_empty_response_is_not_evaluated(
             self.sessions = kwargs["session_manager"]
             self.tools = {}
 
-        async def process_direct(self, *_args, **_kwargs):
-            return SimpleNamespace(content="")
+        process_direct = direct
 
         async def aclose(self) -> None:
             return None
@@ -2142,7 +2154,7 @@ def test_heartbeat_empty_response_is_not_evaluated(
         make_provider=lambda _config: provider,
         message_bus=lambda: bus,
         session_manager=_FakeSessionManager,
-        cron_service=_FakeCron,
+        cron_service=lambda *_args, **_kwargs: cron,
     )
     _patch_fake_agent_loop(monkeypatch, "nanobot.cli.gateway_runtime.AgentLoop", _FakeAgentLoop)
     monkeypatch.setattr("nanobot.channels.manager.ChannelManager", _FakeChannelManager)
@@ -2152,10 +2164,14 @@ def test_heartbeat_empty_response_is_not_evaluated(
     result = runner.invoke(app, ["gateway", "--config", str(config_file)])
 
     assert isinstance(result.exception, _StopGatewayError)
-    cron = seen["cron"]
-    response = asyncio.run(cron.on_job(CronJob(id="heartbeat", name="heartbeat")))
-
-    assert response is None
+    assert asyncio.run(cron.run_job("heartbeat"))
+    direct.assert_awaited_once()
+    bus.publish_outbound.assert_not_awaited()
+    job = cron.get_job("heartbeat")
+    assert job is not None
+    run, = job.state.run_history
+    assert run.status == ("error" if expected_error else "ok")
+    assert run.error == expected_error
 
 
 @pytest.mark.parametrize("yes", [True, False])
@@ -2200,6 +2216,7 @@ def test_webui_creates_config_and_enables_local_websocket_with_one_confirmation(
     assert result.stdout.count("Config:") == 1
     data = json.loads(config_file.read_text(encoding="utf-8"))
     websocket = data["channels"]["websocket"]
+    assert data["tools"]["restrictToWorkspace"] is True
     assert websocket["enabled"] is True
     assert websocket["host"] == "127.0.0.1"
     assert websocket["port"] == 8899
@@ -2219,6 +2236,28 @@ def test_webui_creates_config_and_enables_local_websocket_with_one_confirmation(
     assert "Ctrl+C" in compact_output
     assert seen["lease_release_wait_for_stop"] is False
     assert "stop_timeout" not in seen
+
+
+def test_webui_keeps_profile_restored_during_setup_confirmation(monkeypatch, tmp_path: Path) -> None:
+    config_file = tmp_path / "config.json"
+    restored = json.dumps({
+        "agents": {"defaults": {"workspace": str(tmp_path / "workspace")}},
+        "channels": {"websocket": {"enabled": True, "tokenIssueSecret": "fixture-secret"}},
+    })
+    _patch_webui_provider_ready(monkeypatch)
+    _patch_gateway_ports_free(monkeypatch)
+    _patch_webui_managed_gateway(monkeypatch)
+    monkeypatch.setattr(cli_webui_support, "_cli_can_prompt", lambda: True)
+
+    def restore_profile(_prompt, *, default):
+        config_file.write_text(restored, encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(cli_webui_support.typer, "confirm", restore_profile)
+    result = runner.invoke(app, ["webui", "--config", str(config_file), "--no-open"])
+
+    assert result.exit_code == 0, result.output
+    assert config_file.read_text(encoding="utf-8") == restored
 
 
 @pytest.mark.parametrize("explicit_config", [True, False])
@@ -2676,6 +2715,7 @@ def test_webui_foreground_attaches_to_existing_managed_gateway(monkeypatch, tmp_
     _patch_webui_provider_ready(monkeypatch)
     monkeypatch.setattr("nanobot.cli.webui.sync_workspace_templates", lambda _path, **_kwargs: None)
     monkeypatch.setattr("nanobot.cli.webui._wait_for_webui", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(cli_webui, "_tcp_endpoint_reachable", lambda *_args: True)
     monkeypatch.setattr("nanobot.cli.webui._gateway_health_ready", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         "nanobot.cli.webui_support._gateway_health_ready",
@@ -2874,6 +2914,7 @@ def test_webui_foreground_does_not_claim_unmanaged_gateway(
     config_file.write_text("{}")
     _patch_webui_provider_ready(monkeypatch)
     monkeypatch.setattr("nanobot.cli.webui.sync_workspace_templates", lambda _path, **_kwargs: None)
+    monkeypatch.setattr(cli_webui, "_tcp_endpoint_reachable", lambda *_args: True)
     monkeypatch.setattr("nanobot.cli.webui._gateway_health_ready", lambda *_args: True)
     monkeypatch.setattr("nanobot.cli.webui._webui_endpoint_reachable", lambda *_args: True)
     opened: list[str] = []
@@ -2929,7 +2970,8 @@ def test_webui_foreground_does_not_claim_unmanaged_gateway(
         assert mock_webui_bundle.call_args.kwargs == {"mode": "auto"}
 
 
-def test_webui_foreground_refuses_occupied_webui_port(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("gateway_port_taken", [False, True])
+def test_webui_foreground_refuses_occupied_webui_port(monkeypatch, tmp_path: Path, gateway_port_taken: bool) -> None:
     config_file = tmp_path / "config.json"
     config_file.write_text("{}")
     _patch_webui_provider_ready(monkeypatch)
@@ -2940,7 +2982,7 @@ def test_webui_foreground_refuses_occupied_webui_port(monkeypatch, tmp_path: Pat
         lambda *_args, **_kwargs: False,
     )
     monkeypatch.setattr("nanobot.cli.webui._webui_endpoint_reachable", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr("nanobot.cli.webui._tcp_endpoint_reachable", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(cli_webui, "_tcp_endpoint_reachable", lambda *_args: gateway_port_taken)
     result = runner.invoke(app, ["webui", "--config", str(config_file), "--yes"])
 
     assert result.exit_code == 1
@@ -2966,6 +3008,7 @@ def test_webui_foreground_reports_an_existing_gateway_without_leaking_secret(
         lambda *_args, **_kwargs: True,
     )
     monkeypatch.setattr("nanobot.cli.webui._webui_endpoint_reachable", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(cli_webui, "_tcp_endpoint_reachable", lambda *_args: True)
 
     result = runner.invoke(app, ["webui", "--config", str(config_file), "--yes"])
 
@@ -2995,24 +3038,6 @@ def test_gateway_uses_workspace_from_config_by_default(monkeypatch, tmp_path: Pa
     assert isinstance(result.exception, _StopGatewayError)
     assert seen["config_path"] == config_file.resolve()
     assert seen["workspace"] == Path(config.agents.defaults.workspace)
-
-
-def test_gateway_starts_tokenizer_warmup_before_provider_setup(monkeypatch, tmp_path: Path) -> None:
-    config_file = _write_instance_config(tmp_path)
-    config = Config()
-    config.agents.defaults.workspace = str(tmp_path / "workspace")
-    events = []
-
-    def stop_provider(_config):
-        events.append("provider")
-        raise _StopGatewayError("stop")
-
-    _patch_cli_command_runtime(monkeypatch, config, make_provider=stop_provider)
-    monkeypatch.setattr(cli_gateway_runtime, "warmup_token_encoding", lambda: events.append("warmup"))
-    result = runner.invoke(app, ["gateway", "--config", str(config_file)])
-
-    assert isinstance(result.exception, _StopGatewayError)
-    assert events == ["warmup", "provider"]
 
 
 def test_gateway_workspace_option_overrides_config(monkeypatch, tmp_path: Path) -> None:
@@ -3108,7 +3133,7 @@ def test_gateway_unbound_agent_cron_is_skipped(
         async def process_direct(self, *_args, **_kwargs):
             raise AssertionError("unbound cron job must not use process_direct")
 
-        async def submit_cron_turn(self, _msg: InboundMessage):
+        async def submit_automation_turn(self, _msg: InboundMessage):
             raise AssertionError("unbound cron job must not run as a bound cron turn")
 
         async def aclose(self) -> None:
@@ -3222,7 +3247,7 @@ def test_gateway_bound_cron_runs_as_session_turn(
             self.tools = {}
             seen["agent"] = self
 
-        async def submit_cron_turn(self, msg: InboundMessage):
+        async def submit_automation_turn(self, msg: InboundMessage):
             seen["cron_msg"] = msg
             return OutboundMessage(
                 channel=msg.channel,
@@ -3452,7 +3477,7 @@ def test_gateway_local_trigger_queue_submits_agent_turns(
             self.tools = {}
             self.context = _FakeContext()
             self.sessions = kwargs["session_manager"]
-            self.submit_local_trigger_turn = AsyncMock()
+            self.submit_automation_turn = AsyncMock()
             self.runtime_resolver = MagicMock()
             seen["agent"] = self
 
@@ -3475,6 +3500,7 @@ def test_gateway_local_trigger_queue_submits_agent_turns(
         def __init__(self, *_args, **_kwargs) -> None:
             seen["webui_subagent_manager"] = _kwargs["webui_subagent_manager"]
             seen["webui_discard_session"] = _kwargs["webui_discard_session"]
+            seen["enqueue_if_idle"] = _kwargs["enqueue_if_idle"]
 
         def get_channel(self, name: str) -> object | None:
             return object() if name == "websocket" else None
@@ -3509,13 +3535,14 @@ def test_gateway_local_trigger_queue_submits_agent_turns(
     kwargs = seen["local_trigger_queue_kwargs"]
     assert seen["webui_subagent_manager"] is agent.subagents
     assert seen["webui_discard_session"] == agent.discard_session
-    assert isinstance(agent_kwargs["provider"], UnconfiguredProvider) is bool(setup_error)
+    assert seen["enqueue_if_idle"] == agent.enqueue_if_idle
+    assert isinstance(agent_kwargs["provider"].provider, UnconfiguredProvider) is bool(setup_error)
     refreshed_snapshot = agent_kwargs["provider_snapshot_loader"]()
     assert not isinstance(refreshed_snapshot.provider, UnconfiguredProvider)
     assert "local_trigger_store" in agent_kwargs
     assert kwargs["store"] is agent_kwargs["local_trigger_store"]
     assert "bus" not in kwargs
-    assert kwargs["submit_turn"] is agent.submit_local_trigger_turn
+    assert kwargs["submit_turn"] is agent.submit_automation_turn
     assert kwargs["is_channel_enabled"]("websocket") is True
     assert kwargs["is_channel_enabled"]("telegram") is False
     turn_delivery_factory = agent_kwargs["turn_delivery_factory"]
@@ -3975,6 +4002,9 @@ def test_gateway_failure_exits_nonzero_after_cleanup(
 
         def runtime_snapshot(self):
             return MCPRuntimeSnapshot({})
+
+        def apply_proxy(self, name: str, target: str) -> None:
+            pass
 
         async def reload(self) -> dict[str, object]:
             return {"ok": True}

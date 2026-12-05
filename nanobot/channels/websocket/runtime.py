@@ -29,6 +29,7 @@ from nanobot.channels.websocket.binary_http import BinaryHTTPBridge
 from nanobot.config_base import Base
 from nanobot.runtime_admission import RuntimeMaintenanceError
 from nanobot.session.display_history import MAX_HISTORY_FACT_BYTES
+from nanobot.webui.active_dialogue_feed import ActiveDialogueFeed
 from nanobot.webui.gateway_services import GatewayServices
 from nanobot.webui.http_utils import (
     normalize_config_path as _normalize_config_path,
@@ -369,14 +370,19 @@ class WebSocketChannel(BaseChannel):
 
         self.gateway = gateway
         self._uploads = gateway.uploads
+        dialogues = ActiveDialogueFeed(
+            gateway.session_manager, gateway.settings.config.path.parent / "webui" / "active-dialogues.json",
+            self._webui_connections, self.webui_send_event,
+        )
         self._outbound = WebUIOutboundDelivery(
             self,
             media=gateway.media,
             transcripts=gateway.transcripts,
             temporary_chats=gateway.temporary_chats,
             session_projection=gateway.session_projection,
+            dialogues=dialogues,
         )
-        self._commands = WebUICommandRouter(self, gateway, outbound=self._outbound)
+        self._commands = WebUICommandRouter(self, gateway, outbound=self._outbound, dialogues=dialogues)
 
 
     def webui_subscribers(self, chat_id: str) -> tuple[ServerConnection, ...]:
@@ -677,7 +683,7 @@ class WebSocketChannel(BaseChannel):
         async def handle_binary(request: web.BaseRequest) -> web.StreamResponse:
             try:
                 with self.bus.admission.activity():
-                    return await self._uploads.handle(request)
+                    return await self.gateway.handle_body_request(request)
             except RuntimeMaintenanceError:
                 return web.json_response({"error": "Gateway update is being verified"}, status=503)
 
@@ -1107,17 +1113,17 @@ class WebSocketChannel(BaseChannel):
         await asyncio.sleep(0)
 
     async def send_command_result(self, msg: OutboundMessage) -> Literal["queued"]:
-        await self._outbound.send(msg)
+        await self.send(msg)
         return "queued"
 
     async def send(self, msg: OutboundMessage) -> None:
-        await self._outbound.send(msg)
+        await self._outbound.deliver((msg,))
 
     def can_batch_send(self, previous: OutboundMessage, following: OutboundMessage) -> bool:
         return self._outbound.can_batch_send(previous, following)
 
     async def send_batch(self, messages: Sequence[OutboundMessage]) -> None:
-        await self._outbound.send_batch(messages)
+        await self._outbound.deliver(messages)
 
     def prepare_tool_events(self, msg: OutboundMessage) -> OutboundMessage:
         return msg
@@ -1130,7 +1136,7 @@ class WebSocketChannel(BaseChannel):
         *,
         stream_id: str | None = None,
     ) -> None:
-        await self._outbound.send_reasoning_delta(chat_id, delta, metadata, stream_id=stream_id)
+        await self._outbound.reasoning(chat_id, delta, metadata, stream_id=stream_id)
 
     async def send_reasoning_end(
         self,
@@ -1139,7 +1145,7 @@ class WebSocketChannel(BaseChannel):
         *,
         stream_id: str | None = None,
     ) -> None:
-        await self._outbound.send_reasoning_end(chat_id, metadata, stream_id=stream_id)
+        await self._outbound.reasoning(chat_id, "", metadata, stream_id=stream_id, end=True)
 
     async def send_file_edit_events(
         self,
@@ -1147,7 +1153,7 @@ class WebSocketChannel(BaseChannel):
         edits: list[dict[str, Any]],
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        await self._outbound.send_file_edit_events(chat_id, edits, metadata)
+        await self._outbound.file_edits(chat_id, edits, metadata)
 
     async def send_delta(
         self,
@@ -1160,7 +1166,7 @@ class WebSocketChannel(BaseChannel):
         resuming: bool = False,
         merge_next: bool = False,
     ) -> None:
-        await self._outbound.send_delta(
+        await self._outbound.stream(
             chat_id, delta, metadata, stream_id=stream_id,
             stream_end=stream_end, resuming=resuming, merge_next=merge_next,
         )

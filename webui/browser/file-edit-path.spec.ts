@@ -23,7 +23,7 @@ for (const width of [360, 1024]) {
     await expect(longPath).toContainText("…");
     await expect(references.nth(1)).not.toContainText("…");
     const filename = longPath.locator(".font-semibold");
-    await expect(filename).toHaveCSS("color", "rgb(3, 105, 161)");
+    await expect(filename).toHaveCSS("color", "rgb(32, 119, 129)");
     const tail = await filename.evaluate((element) => {
       const clip = element.parentElement!.parentElement!.getBoundingClientRect();
       const name = element.getBoundingClientRect();
@@ -38,7 +38,7 @@ for (const width of [360, 1024]) {
     await references.nth(1).hover();
     await expect(page.getByRole("tooltip")).toHaveText("src/verify.py");
     await longPath.hover();
-    await expect(filename).toHaveCSS("color", "rgb(7, 89, 133)");
+    await expect(filename).toHaveCSS("color", "rgb(27, 99, 110)");
     const hint = page.getByRole("tooltip");
     await expect(hint).toHaveText(longEditPath);
     const surface = page.locator('[data-radix-popper-content-wrapper] > [data-state="delayed-open"], [data-radix-popper-content-wrapper] > [data-state="instant-open"]');
@@ -50,8 +50,12 @@ for (const width of [360, 1024]) {
     await page.mouse.move(0, 0);
     await longPath.focus();
     await expect(hint).toHaveText(longEditPath);
+    const diff = page.getByTestId("file-edit-diff");
+    await filename.click();
+    await expect(diff).toBeVisible();
+    await expect(page.getByLabel("Opened file")).toBeEmpty();
     await longPath.press("Enter");
-    await expect(page.getByLabel("Opened file")).toHaveText(longEditPath);
+    await expect(diff).toBeHidden();
     await expect(hint).toBeHidden();
     // Check hover before expanding the diff above it, which moves the image row.
     const imagePath = references.nth(3);
@@ -69,6 +73,9 @@ for (const width of [360, 1024]) {
     await imagePath.press("Escape");
     await expect(hint).toBeHidden();
     const toggle = page.getByRole("button", { name: `View changes ${longEditPath}`, exact: true });
+    await marker.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
     const arrow = (await toggle.boundingBox())!;
     const counts = (await page.getByTestId("activity-diff-pair").first().boundingBox())!;

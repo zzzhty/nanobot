@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from agent.session_helpers import make_agent_loop
 from nanobot.agent.context import TranscriptInput
 from nanobot.agent.memory import Consolidator
 from nanobot.agent.runner import AgentRunResult
@@ -560,80 +561,41 @@ def test_subagent_default_max_iterations_matches_agent_defaults(tmp_path):
         max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
     )
 
-    assert mgr.max_iterations == AgentDefaults().max_tool_iterations
-
-
-def test_agent_loop_passes_max_iterations_to_subagents(tmp_path):
-    from nanobot.agent.loop import AgentLoop
-    from nanobot.bus.queue import MessageBus
-
-    bus = MessageBus()
-    provider = MagicMock()
-    provider.get_default_model.return_value = "test-model"
-
-    loop = AgentLoop(
-        bus=bus,
-        provider=provider,
-        workspace=tmp_path,
-        model="test-model",
-        max_iterations=42,
-    )
-
-    assert loop.subagents.max_iterations == 42
+    assert mgr.settings_store.current.max_tool_iterations == AgentDefaults().max_tool_iterations
 
 
 @pytest.mark.asyncio
-async def test_agent_loop_syncs_updated_max_iterations_before_run(tmp_path):
-    from nanobot.agent.loop import AgentLoop
-    from nanobot.bus.queue import MessageBus
+async def test_main_run_keeps_settings_captured_before_prompt_preparation(loop_factory):
+    loop = loop_factory()
+    admitted = loop.settings_store.current
+    prepare = loop.runner.prepare_prompt
 
-    bus = MessageBus()
-    provider = MagicMock()
-    provider.get_default_model.return_value = "test-model"
+    async def prepare_with_changed_limit(*args, **kwargs):
+        loop.settings_store.update(max_tool_iterations=55)
+        return await prepare(*args, **kwargs)
 
-    loop = AgentLoop(
-        bus=bus,
-        provider=provider,
-        workspace=tmp_path,
-        model="test-model",
-        max_iterations=42,
-    )
-    loop.tools.get_definitions = MagicMock(return_value=[])
-
-    async def fake_run(spec):
-        assert spec.max_iterations == 55
-        assert loop.subagents.max_iterations == 55
-        return AgentRunResult(
-            messages=[],
-            stop_reason="done",
-            final_content="done",
-            error=None,
-            tool_events=[],
-            had_injections=False,
-            tools_used=[],
-        )
-
-    loop.runner.run = AsyncMock(side_effect=fake_run)
-    loop.max_iterations = 55
-
-    await loop._run_agent_loop(
-        TranscriptInput(history=[], current_message=None),
-        runtime=loop.llm_runtime(),
-    )
-
-    loop.runner.run.assert_awaited_once()
+    loop.runner.prepare_prompt = prepare_with_changed_limit
+    loop.runner.run = AsyncMock(return_value=AgentRunResult(messages=[], final_content="done"))
+    try:
+        for _ in range(2):
+            await loop._run_agent_loop(
+                TranscriptInput(history=[], current_message=None), runtime=loop.llm_runtime(),
+            )
+        limits = [call.args[0].max_iterations for call in loop.runner.run.await_args_list]
+        assert limits == [admitted.max_tool_iterations, 55]
+    finally:
+        await loop.aclose()
 
 
 @pytest.mark.asyncio
 async def test_drain_pending_no_block_when_no_subagents(tmp_path):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.queue import MessageBus
 
     bus = MessageBus()
     provider = MagicMock()
     provider.get_default_model.return_value = "test-model"
 
-    loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+    loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
 
     pending_queue: asyncio.Queue = asyncio.Queue()
     injection_callback = None
@@ -674,7 +636,6 @@ async def test_drain_pending_no_block_when_no_subagents(tmp_path):
 
 @pytest.mark.asyncio
 async def test_terminal_drain_timeout(tmp_path):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.queue import MessageBus
     from nanobot.session.manager import Session
 
@@ -682,7 +643,7 @@ async def test_terminal_drain_timeout(tmp_path):
     provider = MagicMock()
     provider.get_default_model.return_value = "test-model"
 
-    loop = AgentLoop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
+    loop = make_agent_loop(bus=bus, provider=provider, workspace=tmp_path, model="test-model")
 
     pending_queue: asyncio.Queue = asyncio.Queue()
     session = Session(key="test:drain-timeout")
@@ -739,12 +700,11 @@ async def test_terminal_drain_timeout(tmp_path):
 
 @pytest.mark.asyncio
 async def test_terminal_drain_reuses_one_timeout_budget(tmp_path):
-    from nanobot.agent.loop import AgentLoop
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
     from nanobot.session.manager import Session
 
-    loop = AgentLoop(
+    loop = make_agent_loop(
         bus=MessageBus(),
         provider=MagicMock(),
         workspace=tmp_path,

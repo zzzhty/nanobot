@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from agent.session_helpers import make_agent_loop
 from nanobot.agent.image_queue import TOKEN_KEY, ImageQueue, Input
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.context import RequestContext, request_context
@@ -23,7 +24,7 @@ from nanobot.bus.queue import MessageBus
 def _loop(tmp_path: Path) -> AgentLoop:
     provider = MagicMock()
     provider.get_default_model.return_value = "test-model"
-    return AgentLoop(
+    return make_agent_loop(
         bus=MessageBus(),
         provider=provider,
         workspace=tmp_path,

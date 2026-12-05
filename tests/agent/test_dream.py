@@ -1,7 +1,9 @@
+
 import pytest
 
+from agent.session_helpers import make_agent_loop
 from nanobot.agent.memory import MemoryStore
-from nanobot.config.schema import ModelPresetConfig
+from nanobot.config.schema import Config, ModelPresetConfig
 from nanobot.providers.base import LLMResponse
 from nanobot.security.workspace_access import (
     bind_workspace_scope,
@@ -165,7 +167,6 @@ class TestDreamTools:
 
         assert set(tools.tool_names) == {
             "apply_patch",
-            "edit_file",
             "read_file",
             "write_file",
         }
@@ -174,7 +175,7 @@ class TestDreamTools:
     async def test_dream_can_edit_canonical_memory_files(self, store):
         tools = store.build_dream_tools()
 
-        memory_result = await tools.execute(
+        patch_result = await tools.execute(
             "apply_patch",
             {
                 "edits": [
@@ -183,16 +184,9 @@ class TestDreamTools:
                         "action": "replace",
                         "old_text": "Project X active",
                         "new_text": "Project Y active",
-                    }
+                    },
+                    {"path": "SOUL.md", "action": "replace", "old_text": "Helpful", "new_text": "Precise"},
                 ]
-            },
-        )
-        soul_result = await tools.execute(
-            "edit_file",
-            {
-                "path": "SOUL.md",
-                "old_text": "Helpful",
-                "new_text": "Precise",
             },
         )
         user_result = await tools.execute(
@@ -203,8 +197,7 @@ class TestDreamTools:
             },
         )
 
-        assert "Patch applied" in memory_result
-        assert "Patch applied" in soul_result
+        assert "Patch applied" in patch_result
         assert "Successfully wrote" in user_result
         assert "Project Y active" in store.memory_file.read_text(encoding="utf-8")
         assert "Precise" in store.soul_file.read_text(encoding="utf-8")
@@ -221,11 +214,7 @@ class TestDreamTools:
         assert "Patch applied" in await tools.execute("apply_patch", {"edits": [{
             "path": path, "action": "replace", "old_text": "Region east", "new_text": "Region west",
         }]})
-        await tools.execute("read_file", {"path": path})
-        assert "Patch applied" in await tools.execute("edit_file", {
-            "path": path, "old_text": "Region west", "new_text": "Region north",
-        })
-        assert "Region north" in (store.workspace / path).read_text(encoding="utf-8")
+        assert "Region west" in (store.workspace / path).read_text(encoding="utf-8")
 
     @pytest.mark.asyncio
     async def test_dream_can_write_workspace_skills(self, store):
@@ -298,12 +287,8 @@ class TestDreamTools:
             },
         )
         cursor_result = await tools.execute(
-            "edit_file",
-            {
-                "path": "memory/.dream_cursor",
-                "old_text": "1",
-                "new_text": "2",
-            },
+            "apply_patch",
+            {"edits": [{"path": "memory/.dream_cursor", "action": "replace", "old_text": "1", "new_text": "2"}]},
         )
         history_write_result = await tools.execute(
             "write_file",
@@ -358,7 +343,6 @@ class TestEphemeralDirect:
         """Factory fixture that builds a minimal AgentLoop with mocked deps."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from nanobot.agent.loop import AgentLoop
         from nanobot.agent.memory import MemoryStore
         from nanobot.bus.queue import MessageBus
 
@@ -380,7 +364,7 @@ class TestEphemeralDirect:
             patch("nanobot.agent.loop.SubagentManager") as mock_sub,
         ):
             mock_sub.return_value.cancel_by_session = AsyncMock(return_value=0)
-            loop = AgentLoop(
+            loop = make_agent_loop(
                 bus=bus,
                 provider=provider,
                 workspace=tmp_path,
@@ -394,7 +378,10 @@ class TestEphemeralDirect:
         loop.runtime_resolver._model_presets = {
             "dream": ModelPresetConfig(model="dream-model"),
         }
-        loop.dream_model_preset = "dream"
+        saved = Config()
+        saved.agents.defaults.dream.model_override = "dream"
+        paths = frozenset({"agents.defaults.dream.model_override"})
+        assert loop.settings_store.apply_config(saved, paths) == paths
 
         runtime = loop.dream_runtime()
 
@@ -422,16 +409,12 @@ class TestEphemeralDirect:
         assert any("Read lines 1-1" in str(message.get("content")) for message in measured)
         loop.provider.chat_stream_with_retry.assert_not_awaited()
 
-    async def test_ephemeral_skips_raw_archive(self, tmp_path, _make_loop):
-        from unittest.mock import patch
-
-        loop, store = _make_loop
-
-        with patch.object(loop.context.memory, "raw_archive") as mock_archive:
-            await loop.process_direct(
-                "test", session_key="dream:test", ephemeral=True,
-            )
-            mock_archive.assert_not_called()
+    async def test_ephemeral_turn_leaves_dream_journal_unchanged(self, _make_loop):
+        loop, _ = _make_loop
+        store = loop.context.memory
+        before = store.read_unprocessed_history(0)
+        await loop.process_direct("test", session_key="dream:test", ephemeral=True)
+        assert store.read_unprocessed_history(0) == before
 
     async def test_non_ephemeral_runs_normally(self, tmp_path, _make_loop):
         loop, store = _make_loop
@@ -445,7 +428,6 @@ class TestEphemeralDirect:
         from copy import deepcopy
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from nanobot.agent.loop import AgentLoop
         from nanobot.bus.queue import MessageBus
         from nanobot.providers.base import GenerationSettings
 
@@ -461,7 +443,7 @@ class TestEphemeralDirect:
         provider.generation = GenerationSettings()
         provider.estimate_prompt_tokens.return_value = (100, "test")
         provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="done"))
-        loop = AgentLoop(
+        loop = make_agent_loop(
             bus=MessageBus(), provider=provider, workspace=tmp_path,
             context_window_tokens=32_000,
         )
@@ -550,12 +532,13 @@ class TestEphemeralDirect:
                 finish_reason="tool_calls",
                 tool_calls=[ToolCallRequest(
                     id="call_edit",
-                    name="edit_file",
-                    arguments={
+                    name="apply_patch",
+                    arguments={"edits": [{
                         "path": "SOUL.md",
+                        "action": "replace",
                         "old_text": "text that is not present",
                         "new_text": "replacement",
-                    },
+                    }]},
                 )],
                 usage=None,
             ),
@@ -585,7 +568,6 @@ class TestEphemeralHooks:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from nanobot.agent.hook import AgentHook
-        from nanobot.agent.loop import AgentLoop
         from nanobot.bus.queue import MessageBus
         from nanobot.providers.base import LLMResponse
 
@@ -611,7 +593,7 @@ class TestEphemeralHooks:
             patch("nanobot.agent.loop.SubagentManager") as mock_sub,
         ):
             mock_sub.return_value.cancel_by_session = AsyncMock(return_value=0)
-            loop = AgentLoop(
+            loop = make_agent_loop(
                 bus=bus,
                 provider=provider,
                 workspace=tmp_path,

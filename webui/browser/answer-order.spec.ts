@@ -288,6 +288,30 @@ test.describe("answer order", () => {
     });
   }
 
+  test("keeps the caption in place while a Markdown image loads", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const { emit } = await openThread(page);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/api/media/sign/portrait*", async (route) => {
+      await gate;
+      await route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="300"><rect width="120" height="300" fill="navy"/></svg>' });
+    });
+    emit(
+      { event: "message", ...base, turn_seq: 1, text: "![Portrait](/api/media/sign/portrait#nb-size=120x300)\n\nFigure caption." },
+      { event: "turn_end", ...base, turn_seq: 2 },
+    );
+    const image = page.getByRole("img", { name: "Portrait", exact: true });
+    const caption = page.getByText("Figure caption.", { exact: true });
+    await expect(caption).toBeVisible();
+    await expect(image).toHaveJSProperty("naturalWidth", 0);
+    const captionOffset = async () => (await caption.boundingBox())!.y - (await image.boundingBox())!.y;
+    const before = await captionOffset();
+    release();
+    await expect(image).toHaveJSProperty("naturalHeight", 300);
+    expect(await captionOffset()).toBeCloseTo(before, 0);
+  });
+
   test("keeps a rewritten image intact before a hosted tool", async ({ page }, info) => {
     const { emit, errors } = await openThread(page);
     await page.route("**/api/media/**", (route) => route.fulfill({ contentType: "image/png", body: Buffer.from(
@@ -340,4 +364,30 @@ test.describe("answer order", () => {
     await expect(page.getByText("First last", { exact: true })).toHaveCount(0);
     expect(errors).toEqual([]);
   });
+});
+
+// Exercise the socket projection as well as the row: the content can change
+// while the net counters stay exactly the same.
+test("updates an open file in place across successive tool calls", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("nanobot-webui.settings-preferences", JSON.stringify({ fileEditDisplayMode: "collapsed_diff" })));
+  const { emit, errors } = await openThread(page);
+  emit({ event: "user_message", ...base, text: "Update timeout", starts_turn: true, active_turn_id: turnId });
+  const patch = (from: number, to: number) => ({ format: "unified" as const, text: `--- a/infer.py\n+++ b/infer.py\n@@ -1 +1 @@\n-timeout = ${from}\n+timeout = ${to}\n` });
+  const edit = { call_id: "first", path: "infer.py", tool: "edit_file", phase: "end", status: "done" as const, added: 1, deleted: 1, diff: patch(5, 10) };
+  emit({ event: "file_edit", ...base, turn_seq: 2, edits: [edit] });
+  const toggle = page.getByTestId("file-edit-diff-toggle");
+  await toggle.click();
+  const diff = page.getByTestId("file-edit-diff");
+  await expect(diff.getByText("timeout = 10", { exact: true })).toBeVisible();
+  // An interim answer separates activity surfaces, but does not start a new turn.
+  emit({ event: "delta", ...base, stream_id: "progress", turn_seq: 3, text: "Checking the timeout." },
+    { event: "stream_end", ...base, stream_id: "progress", turn_seq: 4, resuming: true });
+  await expect(page.getByText("Checking the timeout.", { exact: true })).toBeVisible();
+  emit({ event: "file_edit", ...base, turn_seq: 5, edits: [{ ...edit, call_id: "second", diff: patch(10, 30), turn_diff: { added: 1, deleted: 1, diff: patch(5, 30) } }] });
+  await expect(toggle).toHaveCount(1);
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(diff.getByText("timeout = 30", { exact: true })).toBeVisible();
+  await expect(diff.getByText("timeout = 5", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("activity-diff-pair")).toHaveText("+1-1");
+  expect(errors).toEqual([]);
 });

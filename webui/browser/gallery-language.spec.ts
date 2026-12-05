@@ -11,6 +11,7 @@ const locales = [
   { code: "pt-BR", label: "Português (Brasil)", title: "Galeria de componentes", search: "Buscar componentes", preview: "Prévia do componente" },
   { code: "vi", label: "Tiếng Việt", title: "Thư viện thành phần", search: "Tìm thành phần", preview: "Xem trước thành phần" },
   { code: "id", label: "Bahasa Indonesia", title: "Galeri komponen", search: "Cari komponen", preview: "Pratinjau komponen" },
+  { code: "he", label: "עברית", title: "גלריית רכיבים", search: "חיפוש רכיבים", preview: "תצוגה מקדימה של הרכיב" },
 ];
 
 for (const locale of locales) {
@@ -36,6 +37,7 @@ for (const locale of locales) {
     await expect(page.locator(".gallery-code").first()).toHaveText(code);
     expect(inventoryRequests).toBe(1);
     await expect(page.locator("html")).toHaveAttribute("lang", locale.code);
+    await expect(page.locator("html")).toHaveCSS("direction", "ltr");
     expect(await page.evaluate(() => localStorage.getItem("nanobot.locale"))).toBe(locale.code);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
@@ -44,6 +46,21 @@ for (const locale of locales) {
     await expect(page.locator(".gallery-header").getByRole("combobox")).toHaveText(locale.label);
   });
 }
+
+test("language options stay selectable during entry and respect reduced motion", async ({ page }) => {
+  await page.goto("/gallery.html");
+  const trigger = page.locator(".gallery-header").getByRole("combobox");
+  const list = page.getByRole("listbox");
+  for (const reducedMotion of ["no-preference", "reduce"] as const) {
+    await page.emulateMedia({ reducedMotion });
+    await trigger.press("Enter");
+    await expect(list).toHaveCSS("animation-name", reducedMotion === "reduce" ? "none" : "enter");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Escape");
+    await expect(list).toBeHidden();
+    await expect(trigger).toBeFocused();
+  }
+});
 
 for (const key of ["Enter", "Space"]) {
   test(`reselecting the detected language with ${key} saves it`, async ({ page }) => {

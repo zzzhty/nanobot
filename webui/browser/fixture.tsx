@@ -75,7 +75,10 @@ async function loadFixture() {
     }
     case "long-user-message": {
       const { LongUserMessageFixture } = await import("./long-user-message-fixture");
-      return withClient(<LongUserMessageFixture parameters={parameters} />);
+      const { MessageEditingProvider } = await import("@/components/thread/MessageEditing");
+      return withClient(<MessageEditingProvider chatId="long-user-message-preview" enabled busy={false}>
+        <LongUserMessageFixture parameters={parameters} />
+      </MessageEditingProvider>);
     }
     case "composer-action": {
       const { ComposerActionFixture, installMissingMicrophonePreview } = await import("./composer-action-fixture");
@@ -117,10 +120,6 @@ async function loadFixture() {
     case "exec-session": {
       const { ExecSessionFixture } = await import("./exec-session-fixture");
       return <ExecSessionFixture />;
-    }
-    case "sidebar-activity": {
-      const { SidebarActivityFixture } = await import("./sidebar-activity-fixture");
-      return <SidebarActivityFixture />;
     }
     case "chat-failure": {
       const { ChatFailureFixture } = await import("./chat-failure-fixture");
@@ -204,7 +203,7 @@ async function loadFixture() {
     case "settings-icon": {
       const [{ Button }, { SettingsIcon }] = await Promise.all([
         import("@/components/ui/button"),
-        import("@/components/icons/product-icons"),
+        import("@/icons"),
       ]);
       return <Button variant="icon" size="icon" aria-label="Settings"><SettingsIcon className="h-4 w-4" /></Button>;
     }
@@ -232,7 +231,7 @@ if (fixtureCase === "toast" && parameters.has("lang")) {
   if (previous === null) localStorage.removeItem(LOCALE_STORAGE_KEY);
   else localStorage.setItem(LOCALE_STORAGE_KEY, previous);
 }
-if ((["appearance", "long-user-message", "session-transition", "tools-catalog"].includes(fixtureCase ?? "") || historyPreview) && parameters.has("lang")) {
+if ((["appearance", "chat-failure", "composer-action", "long-user-message", "session-transition", "tools-catalog"].includes(fixtureCase ?? "") || historyPreview) && parameters.has("lang")) {
   await setAppLanguage(normalizeLocale(parameters.get("lang")));
 }
 createRoot(document.getElementById("root")!).render(<TooltipProvider>{fixture}</TooltipProvider>);

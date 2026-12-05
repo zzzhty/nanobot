@@ -18,7 +18,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard, TypeVar, cast
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 from loguru import logger
@@ -99,7 +99,7 @@ from nanobot.webui.mutation import MutationResult
 from nanobot.webui.recovery import RecoveryActionError
 from nanobot.webui.session_automations import serialize_automation_jobs
 from nanobot.webui.session_context import session_context_payload
-from nanobot.webui.session_identity import is_webui_session_key
+from nanobot.webui.session_identity import is_webui_session_key, webui_chat_id
 from nanobot.webui.session_list_index import (
     WEBUI_SESSION_INDEX_INTERNAL_FIELDS,
     indexed_workspace_scope,
@@ -133,7 +133,7 @@ from nanobot.webui.transcript import (
     build_webui_trace_detail_response,
     webui_transcript_revision,
 )
-from nanobot.webui.workspace_browser import browse_workspace_directories
+from nanobot.webui.workspace_browser import browse_workspace_directories, workspace_locations
 from nanobot.webui.workspaces import WebUIWorkspaceController
 
 _SLOW_WEBUI_HTTP_LOG_MS = 1_000
@@ -351,6 +351,7 @@ class GatewayHTTPHandler:
         channel_runtime_status: Callable[[], dict[str, Any]] | None = None,
         mcp_runtime_snapshot: Callable[[], MCPRuntimeSnapshot] | None = None,
         mcp_reload: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        mcp_apply_proxy: Callable[[str, str], None] | None = None,
         image_generation_reload: Callable[[], Awaitable[dict[str, Any]]] | None = None,
         skill_state_action: Callable[[set[str]], None] | None = None,
         recovery_action: (
@@ -407,6 +408,7 @@ class GatewayHTTPHandler:
             channel_runtime_status=channel_runtime_status,
             mcp_runtime_snapshot=mcp_runtime_snapshot,
             mcp_reload=mcp_reload,
+            mcp_apply_proxy=mcp_apply_proxy,
             image_generation_reload=image_generation_reload,
             mcp_oauth_redirect_uri=self._mcp_oauth_redirect_uri,
         )
@@ -457,6 +459,8 @@ class GatewayHTTPHandler:
             with self.bus.admission.activity():
                 if action.startswith("settings."):
                     return await self.settings_routes.dispatch_mutation(connection, headers, action, params)
+                if action == "sessions.archive":
+                    return await self._handle_sessions_archive(payload)
                 if action == "session.delete":
                     key = payload.get("key")
                     if not isinstance(key, str) or not key.strip():
@@ -767,7 +771,7 @@ class GatewayHTTPHandler:
         return f"{scheme}://{host}{expected_path}"
 
     def _mcp_oauth_redirect_uri(self, headers: Any) -> str:
-        from nanobot.agent.tools.mcp_oauth import MCP_OAUTH_CALLBACK_PATH
+        from nanobot.agent.tools.mcp_oauth_contract import MCP_OAUTH_CALLBACK_PATH
 
         public_ws_url = urlsplit(self._bootstrap_ws_url(headers))
         scheme = "https" if public_ws_url.scheme == "wss" else "http"
@@ -914,41 +918,57 @@ class GatewayHTTPHandler:
         )
         if session is None:
             return _http_error(404, "session not found")
-        return _http_json_response(session_context_payload(session))
+        return _http_json_response(await asyncio.to_thread(session_context_payload, session))
+
+    async def _handle_sessions_archive(self, payload: dict[str, Any]) -> MutationResult:
+        keys, archived = payload.get("keys"), payload.get("archived")
+        if not isinstance(archived, bool):
+            return MutationResult.failure(400, "archived must be a boolean")
+        if not _is_archive_key_list(keys):
+            return MutationResult.failure(400, "keys must be an array of WebUI session keys")
+        if self.session_manager is None:
+            return MutationResult.failure(503, "session manager unavailable")
+        await ensure_webui_archives_imported(self.session_manager.state)
+        await self.session_manager.state.set_archived(keys, archived)
+        return MutationResult.success({"ok": True})
 
     async def _handle_sessions_list(self, request: WsRequest) -> Response:
         if not self.check_api_token(request):
             return _http_error(401, "Unauthorized")
         if self.session_manager is None:
             return _http_error(503, "session manager unavailable")
+        query_params = parse_qs(urlsplit(request.path).query, keep_blank_values=True)
+        if query_params.get("view") == ["workbench-keys"]:
+            # Capture drafts first: accepting their first message moves them into the store.
+            keys = self.workspaces.staged_chat_keys()
+            manager = self.session_manager
+            keys.update(await manager.state.query_metadata(lambda rows: [
+                row["key"] for row in rows
+                if is_webui_session_key(row["key"]) and manager.types.public_history(row["metadata"])
+            ]))
+            return _http_json_response({"keys": sorted(keys)}, extra_headers=_NO_STORE_HEADERS)
+        values = query_params.get("archived")
+        if values is not None and values not in (["true"], ["false"]):
+            return _http_error(400, "archived must be true or false")
+        archived = None if values is None else values == ["true"]
+        await ensure_webui_archives_imported(self.session_manager.state)
         accept_encoding = _combined_list_header(request.headers, "Accept-Encoding")
 
-        def render(stored: list[dict[str, Any]]) -> Response | None:
-            payload = self._sessions_list_from_snapshot(stored)
-            if payload is None:
-                return None
-            return _http_json_response(payload, accept_encoding=accept_encoding)
+        resolver = SessionHandleResolver(self.session_manager)
 
-        response = await self.session_manager.state.query_metadata(render)
-        if response is None:
-            handles = await SessionHandleResolver(self.session_manager).alist_all_by_key()
+        def render(handles: dict[str, SessionHandle], stored: list[dict[str, Any]]) -> Response:
+            return _http_json_response(self._sessions_list_payload(handles, stored), accept_encoding=accept_encoding)
 
-            def render_allocated(stored: list[dict[str, Any]]) -> Response:
-                return _http_json_response(
-                    self._sessions_list_payload(handles, stored), accept_encoding=accept_encoding,
-                )
+        def snapshot(stored: list[dict[str, Any]]) -> Response | None:
+            handles = resolver.handles_from_metadata(stored, filtered=archived is not None)
+            return render(handles, stored) if handles is not None else None
 
-            response = await self.session_manager.state.query_metadata(render_allocated)
-        return response
-
-    def _sessions_list_from_snapshot(
-        self, stored_sessions: list[dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        assert self.session_manager is not None
-        handles = SessionHandleResolver(self.session_manager).handles_from_metadata(stored_sessions)
-        if handles is None:
-            return None
-        return self._sessions_list_payload(handles, stored_sessions)
+        query = self.session_manager.state.query_metadata
+        response = await query(snapshot, archived=archived)
+        if response is not None:
+            return response
+        handles = await resolver.alist_all_by_key()
+        return await query(lambda stored: render(handles, stored), archived=archived)
 
     def _sessions_list_payload(
         self,
@@ -1173,6 +1193,8 @@ class GatewayHTTPHandler:
             websocket_turn_transcript_persistence_failed(chat_id)
         )
         include_model_requests = _query_first(query, "include_model_requests") == "1"
+        source_version = history.session_version
+        scope_payload = scope.payload()
         revision_variant = {
             "include_model_requests": include_model_requests,
             "context_graph_encoding": _query_first(query, "context_graph_encoding"),
@@ -1186,12 +1208,12 @@ class GatewayHTTPHandler:
             "direction": direction,
             "gateway_instance": self.tokens.instance_id,
             "limit": limit,
-            "session_version": self._read_session_version(decoded_key),
-            "workspace_scope": scope.payload(),
+            "session_version": source_version,
+            "workspace_scope": scope_payload,
         }
-        initial_revision = webui_transcript_revision(decoded_key, history=history, variant=revision_variant)
-        if initial_revision is not None:
-            etag = _quoted_etag(initial_revision)
+        revision = webui_transcript_revision(decoded_key, history=history, variant=revision_variant)
+        if revision is not None:
+            etag = _quoted_etag(revision)
             if _etag_matches(_case_insensitive_header(request.headers, "If-None-Match"), etag):
                 return _http_response(b"", status=304, extra_headers=[*_NO_STORE_HEADERS, ("ETag", etag)])
         build_started = time.perf_counter()
@@ -1205,7 +1227,7 @@ class GatewayHTTPHandler:
                 workspace_path=scope.project_path,
             ),
             session_messages_loader=lambda: self._read_session_messages(decoded_key),
-            session_version_loader=lambda: self._read_session_version(decoded_key),
+            session_version_loader=lambda: source_version,
             active_turn_started_at=active_turn_started_at,
             active_turn_id=active_turn_id,
             active_turn_transcript_persistence_failed=(
@@ -1221,13 +1243,11 @@ class GatewayHTTPHandler:
             diagnostics.build_ms = (time.perf_counter() - build_started) * 1000
         if data is None:
             return _http_error(404, "webui thread not found")
-        data["workspace_scope"] = scope.payload()
-        revision_variant["session_version"] = self._read_session_version(decoded_key)
-        final_revision = webui_transcript_revision(decoded_key, history=history, variant=revision_variant)
+        data["workspace_scope"] = scope_payload
         response_headers = list(_NO_STORE_HEADERS)
-        if final_revision is not None and final_revision == initial_revision:
-            response_headers.append(("ETag", _quoted_etag(final_revision)))
-            data["revision"] = final_revision
+        if revision is not None:
+            response_headers.append(("ETag", _quoted_etag(revision)))
+            data["revision"] = revision
         return _PreparedThreadResponse(
             data=data, headers=response_headers,
         )
@@ -1281,9 +1301,12 @@ class GatewayHTTPHandler:
             return MutationResult.failure(400, "invalid session key")
         if not _is_websocket_channel_session_key(decoded_key):
             return MutationResult.failure(404, "session not found")
-        delete_automations = (_mutation_text(params, "delete_automations") or "").lower()
+        confirmed_ids = params.values.get("confirmed_automation_ids", [])
+        if not _is_string_list(confirmed_ids):
+            return MutationResult.failure(400, "invalid confirmed automation IDs")
         automation_jobs = self.automation_routes.session_jobs(decoded_key)
-        if automation_jobs and delete_automations not in {"1", "true", "yes"}:
+        # A new binding during the undo window needs its own confirmation.
+        if not {job.id for job in automation_jobs}.issubset(confirmed_ids):
             return MutationResult.success(
                 {
                     "deleted": False,
@@ -1353,11 +1376,10 @@ class GatewayHTTPHandler:
     def _handle_workspaces(self, connection: Any, request: WsRequest) -> Response:
         if not self.check_api_token(request):
             return _http_error(401, "Unauthorized")
-        return _http_json_response(
-            self.workspaces.payload(
-                can_change_project=True,  # This HTTP route requires owner API authentication.
-            )
-        )
+        payload = self.workspaces.payload(can_change_project=True)  # Owner API authentication above.
+        if _query_first(_parse_query(request.path), "locations") == "1":
+            payload["locations"] = workspace_locations()
+        return _http_json_response(payload)
 
     def _handle_workspace_favorite(self, payload: dict[str, Any]) -> MutationResult:
         try:
@@ -1658,6 +1680,14 @@ class GatewayHTTPHandler:
             content_type=ctype,
             extra_headers=[("Cache-Control", cache), *extra_headers],
         )
+
+
+def _is_string_list(value: object) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(isinstance(item, str) for item in cast(list[object], value))
+
+
+def _is_archive_key_list(value: object) -> TypeGuard[list[str]]:
+    return _is_string_list(value) and all(_API_KEY_RE.fullmatch(key) and webui_chat_id(key) for key in value)
 
 
 def _is_websocket_channel_session_key(key: str) -> bool:

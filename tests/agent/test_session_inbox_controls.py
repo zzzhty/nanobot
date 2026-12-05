@@ -4,14 +4,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.session_helpers import run_session, stop_loop, visible_message
+from agent.session_helpers import make_agent_loop, run_session, stop_loop, visible_message
 from nanobot.agent.automation_turns import AutomationTurnError
-from nanobot.agent.loop import AgentLoop
 from nanobot.agent.session_inbox import SessionInbox
 from nanobot.agent.tools.context import current_request_context
 from nanobot.agent.tools.cron import CronTool
 from nanobot.bus.events import InboundMessage, OutboundMessage
-from nanobot.bus.outbound_events import CommandResultEvent
+from nanobot.bus.outbound_events import CommandResultEvent, TurnFailureNotice
 from nanobot.bus.queue import MessageBus
 from nanobot.bus.runtime_events import TurnCompleted
 from nanobot.command.results import message_text
@@ -41,7 +40,7 @@ async def loop(tmp_path):
     provider.generation = GenerationSettings(max_tokens=100)
     provider.can_resume_conversation_state.return_value = False
     provider.estimate_prompt_tokens.return_value = (100, "test")
-    agent = AgentLoop(
+    agent = make_agent_loop(
         bus=MessageBus(), provider=provider, workspace=tmp_path, model="test-model",
         builtin_assembly=install_goal,
     )
@@ -227,19 +226,19 @@ async def test_rejected_input_does_not_stop_other_sessions(loop, monkeypatch, re
         async with asyncio.timeout(5):
             while True:
                 message = await loop.bus.consume_outbound()
-                if message.chat_id == chat_id and message.event is None:
+                if message.chat_id == chat_id and (message.event is None or isinstance(message.event, TurnFailureNotice)):
                     return message
 
     original_list = loop.sessions._store.list_metadata
 
-    def blocked_list():
+    def blocked_list(**filters):
         readers_started.set()
         assert release_readers.wait(5)
-        return original_list()
+        return original_list(**filters)
 
     loop.provider.chat_stream_with_retry = chat
     if rejection == "idle":
-        loop.auto_compact._ttl = 15
+        loop.settings_store.update(session_ttl_minutes=15)
         original_check = loop.auto_compact.check_expired
 
         async def observed_check(*args, **kwargs):
@@ -275,7 +274,8 @@ async def test_rejected_input_does_not_stop_other_sessions(loop, monkeypatch, re
                 metadata={"webui": True}, session_generation=session.generation,
             )
             await loop.bus.publish_inbound(rejected)
-            assert (await reply("busy")).content == "Sorry, I encountered an error."
+            notice = await reply("busy")
+            assert (notice.event, notice.content) == (TurnFailureNotice("internal"), "")
         assert not run_task.done()
 
         release_readers.set()
@@ -297,22 +297,38 @@ async def test_rejected_input_does_not_stop_other_sessions(loop, monkeypatch, re
         await asyncio.gather(run_task, return_exceptions=True)
 
 
-def _automation_message(kind: str, name: str) -> InboundMessage:
+def _automation_message(kind: str, name: str, *, turn_id: str | None = None) -> InboundMessage:
+    turn_id = name if turn_id is None else turn_id
     metadata = (
         {
-            CRON_TRIGGER_META: {"job_id": name, "run_id": name, "persist_content": name},
+            CRON_TRIGGER_META: {"job_id": name, "run_id": turn_id, "persist_content": name},
             CRON_DEFER_UNTIL_IDLE_META: True,
         }
         if kind == "cron"
         else {
             LOCAL_TRIGGER_META: {
-                "trigger_id": name, "delivery_id": name, "persist_content": name,
+                "trigger_id": name, "delivery_id": turn_id, "persist_content": name,
             },
         }
     )
     return InboundMessage(
         channel="websocket", sender_id=kind, chat_id="test", content=name, metadata=metadata,
     )
+
+
+async def test_cron_failure_completes_even_if_its_notice_cannot_be_queued(loop):
+    msg = _automation_message("cron", "unavailable")
+    msg.channel = "telegram"
+    loop.provider.chat_stream_with_retry = AsyncMock(side_effect=RuntimeError("turn failed"))
+
+    def reject_notice(outbound):
+        if isinstance(outbound.event, TurnFailureNotice):
+            raise RuntimeError("outbox full")
+        return outbound
+
+    loop.bus.prepare_outbound = reject_notice
+    with pytest.raises(AutomationTurnError, match="turn failed"):
+        await asyncio.wait_for(loop.submit_automation_turn(msg), timeout=3)
 
 
 @pytest.mark.parametrize("kind", ["cron", "local_trigger"])
@@ -352,16 +368,15 @@ async def test_automation_turn_is_deferred_while_session_active(loop, kind):
 
 @pytest.mark.parametrize("kind", ["cron", "local_trigger"])
 async def test_submitted_automation_reports_pending_until_completed(loop, kind):
-    coordinator = loop._cron_turns if kind == "cron" else loop._local_trigger_turns
+    coordinator = loop._automation_turns
     coordinator._enqueue = AsyncMock()
-    submit = loop.submit_cron_turn if kind == "cron" else loop.submit_local_trigger_turn
     pending_ids = (
         loop.pending_cron_job_ids_for_session
         if kind == "cron"
         else loop.pending_local_trigger_ids_for_session
     )
     msg = _automation_message(kind, "pending")
-    submit_task = asyncio.create_task(submit(msg))
+    submit_task = asyncio.create_task(loop.submit_automation_turn(msg))
 
     try:
         await asyncio.sleep(0)
@@ -405,22 +420,34 @@ async def test_automation_turns_complete_independently(loop, first_kind, second_
 
     loop.provider.chat_stream_with_retry = chat
     second_kind = "local_trigger" if first_kind == "cron" else "cron"
-    submit = {"cron": loop.submit_cron_turn, "local_trigger": loop.submit_local_trigger_turn}
+    first_msg = _automation_message(first_kind, "first", turn_id="shared")
+    second_msg = _automation_message(second_kind, "second", turn_id="shared")
+    pending_ids = {
+        "cron": loop.pending_cron_job_ids_for_session,
+        "local_trigger": loop.pending_local_trigger_ids_for_session,
+    }
+    key = first_msg.session_key
     tasks = []
     if bus_running:
         tasks.append(asyncio.create_task(loop.run()))
         await asyncio.sleep(0)
-    first = asyncio.create_task(submit[first_kind](_automation_message(first_kind, "first")))
+    first = asyncio.create_task(loop.submit_automation_turn(first_msg))
     tasks.append(first)
     try:
         await asyncio.wait_for(started.wait(), timeout=3)
-        second = asyncio.create_task(submit[second_kind](_automation_message(second_kind, "second")))
+        second = asyncio.create_task(loop.submit_automation_turn(second_msg))
         tasks.append(second)
         await asyncio.sleep(0)
-        assert not second.done()
+        assert pending_ids[first_kind](key) == {"first"}
+        assert pending_ids[second_kind](key) == {"second"}
+        duplicate = _automation_message(first_kind, "another definition", turn_id="shared")
+        with pytest.raises(RuntimeError, match="already pending"):
+            await asyncio.wait_for(loop.submit_automation_turn(duplicate), timeout=3)
         release.set()
         first_response = await asyncio.wait_for(first, timeout=3)
         assert first_response.content == "first response"
+        assert pending_ids[first_kind](key) == set()
+        assert pending_ids[second_kind](key) == {"second"}
         assert not second.done()
         release_second.set()
         if second_fails:
@@ -430,10 +457,9 @@ async def test_automation_turns_complete_independently(loop, first_kind, second_
             second_response = await asyncio.wait_for(second, timeout=3)
             assert second_response.content == "second response"
         assert senders == [first_kind, second_kind]
-        assert loop.pending_cron_job_ids_for_session("websocket:test") == set()
-        assert loop.pending_local_trigger_ids_for_session("websocket:test") == set()
-        loop.sessions.invalidate("websocket:test")
-        session = loop.sessions.get_or_create("websocket:test")
+        assert pending_ids[second_kind](key) == set()
+        loop.sessions.invalidate(key)
+        session = loop.sessions.get_or_create(key)
         user_rows = [message for message in session.messages if message["role"] == "user"]
         assert [message[AUTOMATION_HISTORY_META]["kind"] for message in user_rows] == [
             first_kind, second_kind,
@@ -462,8 +488,8 @@ async def test_cancelled_session_completes_queued_automation_waiters(loop):
     tasks = [worker]
     try:
         await asyncio.wait_for(started.wait(), timeout=3)
-        cron = asyncio.create_task(loop.submit_cron_turn(_automation_message("cron", "cron")))
-        trigger = asyncio.create_task(loop.submit_local_trigger_turn(
+        cron = asyncio.create_task(loop.submit_automation_turn(_automation_message("cron", "cron")))
+        trigger = asyncio.create_task(loop.submit_automation_turn(
             _automation_message("local_trigger", "trigger"),
         ))
         tasks.extend([cron, trigger])
@@ -492,22 +518,25 @@ async def test_cancelled_session_completes_queued_automation_waiters(loop):
 async def test_stopped_followups_are_not_recovered_but_shutdown_preserves_them(
     loop,
     tmp_path,
+    monkeypatch,
     followup_still_queued,
     shutdown,
 ):
     started = asyncio.Event()
 
-    async def chat(**kwargs):
+    async def hold_turn(_msg, **_kwargs):
         started.set()
         await asyncio.Event().wait()
 
-    loop.provider.chat_stream_with_retry = chat
+    # Only the inbox owner must be busy. Keep the real journal, cancellation and
+    # restart scan without making this test depend on prompt or provider startup.
+    monkeypatch.setattr(loop, "_process_message", hold_turn)
     key = "websocket:test"
-    (await loop._enqueue_session_message(InboundMessage(
+    await loop._enqueue_session_message(InboundMessage(
         channel="websocket", sender_id="u", chat_id="test", content="first",
         metadata={"webui": True},
-    )))
-    await asyncio.wait_for(started.wait(), timeout=3)
+    ))
+    await asyncio.wait_for(started.wait(), timeout=30)
     (await loop._enqueue_session_message(InboundMessage(
         channel="websocket", sender_id="u", chat_id="test", content="cancel me",
         metadata={"webui": True},
@@ -606,7 +635,6 @@ async def test_stop_does_not_strand_automation_submitted_during_cleanup(
     loop, monkeypatch, kind, handoff_started,
 ):
     cleaning_exec = asyncio.Event()
-    submit_turn = loop.submit_cron_turn if kind == "cron" else loop.submit_local_trigger_turn
     cancel_launches = loop._exec_session_manager._cancel_launches
 
     async def observe_launch_cleanup(launches):
@@ -625,7 +653,7 @@ async def test_stop_does_not_strand_automation_submitted_during_cleanup(
             channel="websocket", sender_id="user", chat_id="test", content="/stop",
         )))
         await cleaning_exec.wait()
-        submitted = tasks.create_task(submit_turn(_automation_message(kind, "new work")))
+        submitted = tasks.create_task(loop.submit_automation_turn(_automation_message(kind, "new work")))
         await stop
         while True:
             reply = await loop.bus.consume_outbound()
@@ -660,7 +688,7 @@ async def test_automation_arriving_during_queue_cancellation_is_not_stranded(loo
         try:
             await notifying.wait()
             msg = _automation_message("cron", "after queue cancellation")
-            submitted = tasks.create_task(loop.submit_cron_turn(msg))
+            submitted = tasks.create_task(loop.submit_automation_turn(msg))
             while "after queue cancellation" not in loop.pending_cron_job_ids_for_session(msg.session_key):
                 await asyncio.sleep(0)
         finally:
@@ -700,7 +728,7 @@ async def test_shutdown_rejects_automation_before_starting_cleanup(loop):
         # The snapshot contains another session; both same-key and cross-session
         # submitters must see the closed runtime, not just its active inboxes.
         with pytest.raises(RuntimeError, match="Session execution is closing"):
-            await asyncio.wait_for(loop.submit_local_trigger_turn(
+            await asyncio.wait_for(loop.submit_automation_turn(
                 _automation_message("local_trigger", "during shutdown"),
             ), timeout=3)
     finally:
@@ -793,12 +821,12 @@ async def test_replacement_waits_for_same_session_resource_cleanup(loop, monkeyp
                 channel="websocket", sender_id="user", chat_id="test", content="/stop",
             ))
             await cleaning.wait()
-            submitted = asyncio.create_task(loop.submit_cron_turn(
+            submitted = asyncio.create_task(loop.submit_automation_turn(
                 _automation_message("cron", "same session"),
             ))
             other = _automation_message("cron", "other session")
             other.chat_id = "other"
-            assert (await loop.submit_cron_turn(other)).content == "automation finished"
+            assert (await loop.submit_automation_turn(other)).content == "automation finished"
             release.set()
             assert (await submitted).content == "automation finished"
         assert cleanup_at_dispatch == [True]
@@ -852,7 +880,7 @@ async def test_shutdown_joins_control_when_no_worker_remains(loop, monkeypatch):
 @pytest.mark.parametrize("action", ["stop", "close"])
 async def test_cancel_before_worker_runs_completes_automation(loop, action):
     loop.provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="unused"))
-    submit = asyncio.create_task(loop.submit_cron_turn(_automation_message("cron", "queued")))
+    submit = asyncio.create_task(loop.submit_automation_turn(_automation_message("cron", "queued")))
     try:
         await asyncio.sleep(0)
         assert "websocket:test" in loop._pending_queues
@@ -888,8 +916,7 @@ async def test_cancel_before_execution_completes_automation(loop, kind, action, 
         blocker = loop._get_session_lock(key)
     await blocker.acquire()
     loop.provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="unused"))
-    submit_turn = loop.submit_cron_turn if kind == "cron" else loop.submit_local_trigger_turn
-    submitted = asyncio.create_task(submit_turn(_automation_message(kind, "waiting")))
+    submitted = asyncio.create_task(loop.submit_automation_turn(_automation_message(kind, "waiting")))
     try:
         async with asyncio.timeout(3):
             while key not in loop._pending_queues or not loop._pending_queues[key].empty():
@@ -934,8 +961,8 @@ async def test_ingress_sources_share_one_session_worker(loop, bus_running):
         else:
             (await loop._enqueue_session_message(first))
         await asyncio.wait_for(started.wait(), timeout=3)
-        cron = asyncio.create_task(loop.submit_cron_turn(_automation_message("cron", "cron")))
-        trigger = asyncio.create_task(loop.submit_local_trigger_turn(
+        cron = asyncio.create_task(loop.submit_automation_turn(_automation_message("cron", "cron")))
+        trigger = asyncio.create_task(loop.submit_automation_turn(
             _automation_message("local_trigger", "trigger"),
         ))
         tasks.extend([cron, trigger])
@@ -985,7 +1012,7 @@ async def test_cron_restriction_follows_the_current_turn(loop, tmp_path, start_w
 
     loop.provider.chat_stream_with_retry = chat
     if start_with_cron:
-        first = asyncio.create_task(loop.submit_cron_turn(_automation_message("cron", "first")))
+        first = asyncio.create_task(loop.submit_automation_turn(_automation_message("cron", "first")))
     else:
         first = asyncio.create_task(run_session(loop, InboundMessage(
             channel="websocket", sender_id="u", chat_id="test", content="first",
@@ -994,10 +1021,10 @@ async def test_cron_restriction_follows_the_current_turn(loop, tmp_path, start_w
     try:
         await asyncio.wait_for(started.wait(), timeout=3)
         if not start_with_cron:
-            tasks.append(asyncio.create_task(loop.submit_cron_turn(
+            tasks.append(asyncio.create_task(loop.submit_automation_turn(
                 _automation_message("cron", "cron"),
             )))
-        tasks.append(asyncio.create_task(loop.submit_local_trigger_turn(
+        tasks.append(asyncio.create_task(loop.submit_automation_turn(
             _automation_message("local_trigger", "trigger"),
         )))
         await asyncio.sleep(0)
@@ -1019,7 +1046,7 @@ async def test_cron_restriction_follows_the_current_turn(loop, tmp_path, start_w
 
 @pytest.mark.parametrize("complete_on_followup", [False, True])
 async def test_active_goal_prioritizes_real_followup_before_internal_prompt(loop, complete_on_followup):
-    loop.max_iterations = 1
+    loop.settings_store.update(max_tool_iterations=1)
     loop.tools.prepare_call = MagicMock(return_value=(None, {}, None))
     loop.tools.execute = AsyncMock(return_value="ok")
     session = loop.sessions.get_or_create("cli:test")
@@ -1073,7 +1100,7 @@ async def test_active_goal_prioritizes_real_followup_before_internal_prompt(loop
 
 
 async def test_active_goal_keeps_origin_until_queued_independent_command_runs(loop):
-    loop.max_iterations = 1
+    loop.settings_store.update(max_tool_iterations=1)
     loop.tools.prepare_call = MagicMock(return_value=(None, {}, None))
     loop.tools.execute = AsyncMock(return_value="ok")
     key = "feishu:chat-a"

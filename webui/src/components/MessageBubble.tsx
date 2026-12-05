@@ -9,9 +9,20 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { Activity, Check, ChevronRight, CircleAlert, Clock3, Copy, Quote, Wrench } from "lucide-react";
+import {
+  Activity,
+  Check,
+  ChevronRight,
+  CircleAlert,
+  Copy,
+  EditIcon,
+  ForkArrow,
+  Quote,
+  Wrench,
+} from "@/icons";
 import { useTranslation } from "react-i18next";
 import { DisclosureContent } from "@/components/ui/disclosure";
+import { LoadingRing } from "@/components/ui/loading-ring";
 
 import { AttachmentTile } from "@/components/AttachmentTile";
 import { CodeBlock } from "@/components/CodeBlock";
@@ -28,6 +39,7 @@ import { ReasoningRow } from "@/components/thread/activity/ReasoningRow";
 import { StreamingLabelSheen } from "@/components/ui/streaming-label-sheen";
 import { ContextCompactionNotice } from "@/components/thread/ContextCompactionNotice";
 import { UserMessageText } from "@/components/UserMessageText";
+import { linkMessageAttachments, type LinkedAttachment } from "@/lib/inline-attachments";
 import { HoverHint } from "@/components/ui/tooltip";
 import { useToast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
@@ -42,7 +54,6 @@ import type {
   SlashCommand,
   UICliAppAttachment,
   UIMcpPresetAttachment,
-  UIImage,
   UIMediaAttachment,
   UIMessage,
   MessageDeliveryErrorKind,
@@ -57,26 +68,11 @@ interface MessageBubbleProps {
   slashCommands?: SlashCommand[];
   onOpenFilePreview?: (path: string) => void;
   contextMenu?: ReactNode;
+  editor?: { input: ReactNode; actions: ReactNode };
 }
 
 function ForkArrowIcon({ className }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      aria-hidden
-    >
-      <path d="M16 3h5v5" />
-      <path d="M8 3H3v5" />
-      <path d="m21 3-7.536 7.536A5 5 0 0 0 12 14.07V21" />
-      <path d="m3 3 7.536 7.536A5 5 0 0 1 12 14.07V15" />
-    </svg>
-  );
+  return <ForkArrow className={className} />;
 }
 
 function useMessageCopy(content: string) {
@@ -121,13 +117,13 @@ export function MessageCopyButton({ message, className }: { message: UIMessage; 
   return <HoverHint content={label} side="top" align="center"><button type="button" data-message-block-copy-action
     onClick={onCopy} aria-label={label}
     className={cn(
-      "inline-flex h-[var(--message-block-control-size)] w-[var(--message-block-action-width)] items-center justify-center rounded-control",
+      "icon-action relative inline-flex h-[var(--message-block-control-size)] w-[var(--message-block-action-width)] items-center justify-center rounded-control",
       "text-muted-foreground transition-[color] hover:text-foreground",
       "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transform-none",
       className,
     )}>
-    {copied ? <Check className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-      : <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />}
+    {copied ? <Check className="h-3.5 w-3.5" aria-hidden />
+      : <Copy className="h-3.5 w-3.5" aria-hidden />}
   </button></HoverHint>;
 }
 
@@ -142,6 +138,8 @@ interface MessageBlockMenuActionsProps {
   message: UIMessage;
   isTurnStreaming?: boolean;
   onForkFromHere?: () => void;
+  onEdit?: () => void;
+  editDisabledReason?: string | null;
   activity?: MessageBlockMenuActivity;
   sheet?: boolean;
 }
@@ -150,6 +148,8 @@ export function MessageBlockMenuActions({
   message,
   isTurnStreaming = false,
   onForkFromHere,
+  onEdit,
+  editDisabledReason,
   activity,
   sheet = false,
 }: MessageBlockMenuActionsProps) {
@@ -197,7 +197,7 @@ export function MessageBlockMenuActions({
       aria-expanded={activity.expanded} aria-controls={activity.controls} aria-label={activity.label}
       className={cn("inline-flex h-[var(--message-block-control-size)] w-[var(--message-block-action-width)] items-center justify-center rounded-control text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         sheet && "w-full justify-start gap-2 px-2 text-sm hover:bg-muted/70")}>
-      <Activity className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden />
+      <Activity className="h-3.5 w-3.5" aria-hidden />
       {sheet ? activity.label : null}
     </button>
   );
@@ -206,6 +206,25 @@ export function MessageBlockMenuActions({
       <div className={sheet ? "flex flex-col items-stretch gap-1" : "flex max-w-full items-center"}>
         {!sheet && hasText ? <MessageCopyButton message={message} className="shrink-0" /> : null}
         {!sheet && fallbackSources}
+        {onEdit ? (
+          <HoverHint enabled={!sheet} content={editDisabledReason || t("message.editMessage")}>
+            <span
+              className={cn(sheet ? "w-full" : "inline-flex rounded-control",
+                !sheet && editDisabledReason && "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}
+              tabIndex={!sheet && editDisabledReason ? 0 : undefined}
+              aria-label={!sheet && editDisabledReason ? `${t("message.editMessage")}: ${editDisabledReason}` : undefined}
+            >
+              <button type="button" data-message-block-edit-action onClick={onEdit}
+                disabled={!!editDisabledReason} aria-label={t("message.editMessage")}
+                className={cn("icon-action relative inline-flex h-[var(--message-block-control-size)] w-[var(--message-block-action-width)] items-center justify-center rounded-control text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+                  sheet && "w-full justify-start gap-2 px-2 text-sm hover:bg-muted/70 disabled:hover:bg-transparent")}>
+                <EditIcon className="h-3.5 w-3.5" aria-hidden />
+                {sheet ? t("message.editMessage") : null}
+              </button>
+              {sheet && editDisabledReason ? <span className="block px-2 pb-2 text-left text-xs text-muted-foreground">{editDisabledReason}</span> : null}
+            </span>
+          </HoverHint>
+        ) : null}
         {showFork ? (
           <HoverHint content={t("message.forkFromHere")}>
             <button type="button" onClick={onForkFromHere}
@@ -274,18 +293,7 @@ function UserDeliveryStatus({
   errorDetail?: string;
 }) {
   const { t } = useTranslation();
-  if (status !== "sending" && status !== "failed") return null;
-  if (status === "sending") {
-    return (
-      <span
-        role="status"
-        className="inline-flex items-center gap-1 text-[12px] leading-none text-muted-foreground"
-      >
-        <Clock3 className="h-3.5 w-3.5" aria-hidden />
-        {t("message.delivery.sending")}
-      </span>
-    );
-  }
+  if (status !== "failed") return null;
 
   if (errorDetail === "temporary_chat_command_rejected") {
     return <span role="alert" className="text-[12px] text-destructive">{t("errors.turnRejected.temporaryCommand")}</span>;
@@ -325,41 +333,6 @@ function UserDeliveryStatus({
   );
 }
 
-function IncomingSessionMessage({
-  message,
-  contextMenu,
-  onOpenFilePreview,
-}: {
-  message: UIMessage;
-  contextMenu?: ReactNode;
-  onOpenFilePreview?: (path: string) => void;
-}) {
-  const handle = message.sessionMessage!.session;
-  const handleName = `@${handle.name}`;
-
-  return (
-    <div
-      data-session-message
-      className="group relative mr-auto w-fit min-w-0 max-w-[min(85%,36rem)] text-reading"
-    >
-      <div className="mb-1.5 flex items-center px-4 text-[12px] text-muted-foreground">
-        <SessionHandleLabel id={handle.id}>{handleName}</SessionHandleLabel>
-      </div>
-      <div data-theme-surface className="relative min-w-0 rounded-floating bg-secondary/70 px-4 py-2">
-        {contextMenu}
-        <div data-assistant-selectable="true" className="min-w-0">
-          <MarkdownText
-            preserveStreamingLayout
-            onOpenFilePreview={onOpenFilePreview}
-          >
-            {message.content}
-          </MarkdownText>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export function MessageBubble({
   message,
   temporary = false,
@@ -368,8 +341,10 @@ export function MessageBubble({
   slashCommands = [],
   onOpenFilePreview,
   contextMenu,
+  editor,
 }: MessageBubbleProps) {
   const { t } = useTranslation();
+  const mediaId = useId();
   const mentionCliApps = useMemo(
     () => mergeCliMentionApps(cliApps, message.cliApps),
     [cliApps, message.cliApps],
@@ -393,36 +368,48 @@ export function MessageBubble({
   }
 
   if (message.role === "user" && message.sessionMessage) {
+    const { session } = message.sessionMessage;
     return (
-      <IncomingSessionMessage
-        message={message}
-        contextMenu={contextMenu}
-        onOpenFilePreview={onOpenFilePreview}
-      />
+      <div data-session-message className="group relative mr-auto w-fit min-w-0 max-w-[min(85%,36rem)] text-reading">
+        <div className="mb-1.5 flex items-center px-4 text-[12px] text-muted-foreground">
+          <SessionHandleLabel id={session.id}>{`@${session.name}`}</SessionHandleLabel>
+        </div>
+        <UserTextBubble messageId={message.id} contentKey={message.content} contextMenu={contextMenu} bodyClassName="bg-secondary/70">
+          <div data-assistant-selectable="true" className="min-w-0">
+            <MarkdownText preserveStreamingLayout onOpenFilePreview={onOpenFilePreview}>{message.content}</MarkdownText>
+          </div>
+        </UserTextBubble>
+      </div>
     );
   }
 
   if (message.role === "user") {
-    const images = message.images ?? [];
-    const media = message.media ?? [];
-    const hasImages = images.length > 0;
-    const hasMedia = media.length > 0;
     const parsedMessage = parseQuotedUserMessage(message.content);
     const userContent = parsedMessage.content;
-    const hasText = userContent.trim().length > 0;
-    const showDeliveryStatus =
-      message.deliveryStatus === "sending" || message.deliveryStatus === "failed";
+    const slashCommand = matchingSlashCommand(userContent, slashCommands);
+    const body = slashCommand ? userContent.slice(slashCommand.command.length) : userContent;
+    const { media, ranges } = linkMessageAttachments(body,
+      message.media?.length ? message.media : (message.images ?? []).map(image => ({ ...image, kind: "image" })), mediaId);
+    const showTextBubble = !!editor || userContent.trim().length > 0;
+    const isSending = message.deliveryStatus === "sending";
+    const isFailed = message.deliveryStatus === "failed";
     const processingStatus = message.processingStatus;
     const showProcessingStatus = !temporary && processingStatus === "pending";
-    const mediaEdgeState: PendingEdgeState = !hasText ? edgeState : "solid";
-    const mediaSealEnd = !hasText ? completeSeal : undefined;
-    const userMedia = hasImages
-      ? <ImageGallery images={images} align="right" size="compact" edgeState={mediaEdgeState} onSealEnd={mediaSealEnd} />
-      : hasMedia
-        ? <MessageMedia media={media} align="right" pending={message.deliveryStatus === "sending"} edgeState={mediaEdgeState} onSealEnd={mediaSealEnd} />
-        : null;
+    const mediaEdgeState: PendingEdgeState = showTextBubble ? "solid" : edgeState;
+    const mediaSealEnd = showTextBubble ? undefined : completeSeal;
+    const userMedia = message.images?.length
+      ? <ImageGallery images={media} align="right" size="compact" edgeState={mediaEdgeState} onSealEnd={mediaSealEnd} />
+      : media.length ? <MessageMedia media={media} align="right" pending={isSending} edgeState={mediaEdgeState} onSealEnd={mediaSealEnd} /> : null;
+    const sendingIndicator = isSending ? (
+      <span
+        aria-hidden="true"
+        data-sending-indicator
+        className="user-message-sending-indicator pointer-events-none absolute right-full top-1/2 mr-2 -translate-y-1/2 text-muted-foreground/65"
+      >
+        <LoadingRing className="size-3.5" strokeWidth="2.4" />
+      </span>
+    ) : null;
     const quotedContext = parsedMessage.quotedContext;
-    const slashCommand = matchingSlashCommand(userContent, slashCommands);
     const bangPrefix = /^(\s*)!/.exec(userContent);
     const messageText = bangPrefix ? (
       <>
@@ -432,42 +419,49 @@ export function MessageBubble({
         </InlineTokenHighlight>
         {userContent.slice(bangPrefix[0].length)}
       </>
-    ) : slashCommand ? (
+    ) : (
       <>
-        <SlashCommandText command={slashCommand.command} />
+        {slashCommand && <SlashCommandText command={slashCommand.command} />}
         <UserMessageText
-          text={userContent.slice(slashCommand.command.length)}
+          text={body}
+          attachments={ranges}
           cliApps={mentionCliApps}
           mcpPresets={mentionMcpPresets}
           sessionMentions={message.sessionMentions}
         />
       </>
-    ) : (
-      <UserMessageText
-        text={userContent}
-        cliApps={mentionCliApps}
-        mcpPresets={mentionMcpPresets}
-        sessionMentions={message.sessionMentions}
-      />
     );
     return (
-      <div
-        className="group relative ml-auto flex w-fit max-w-[min(85%,36rem)] flex-col items-end gap-1.5"
-      >
-        {!hasText ? contextMenu : null}
-        {userMedia}
+      <div className="group relative ml-auto flex w-fit max-w-[min(85%,36rem)] flex-col items-end gap-1.5">
+        {!showTextBubble ? contextMenu : null}
+        {!showTextBubble ? sendingIndicator : null}
+        {userMedia ? (
+          !showTextBubble ? (
+            <div className={cn("transition-opacity duration-200 ease-out motion-reduce:transition-none", isSending && "opacity-65")}>
+              {userMedia}
+            </div>
+          ) : userMedia
+        ) : null}
         {quotedContext ? (
           <UserQuotedContext
             text={quotedContext}
             label={t("thread.composer.quotedContext")}
           />
         ) : null}
-        {hasText ? (
+        {showTextBubble ? (
           <UserTextBubble
             messageId={message.id}
+            textEditor={editor?.input}
             contentKey={userContent}
             temporary={temporary}
-            showProcessingStatus={showProcessingStatus}
+            sendingIndicator={sendingIndicator}
+            bodyClassName={cn(
+              "ml-auto w-fit text-left text-reading whitespace-pre-wrap [overflow-wrap:anywhere]",
+              temporary ? "border border-dashed border-muted-foreground/40 bg-transparent" : "user-message-surface bg-secondary/70",
+              showProcessingStatus && "user-message-surface-dashed",
+              "transition-opacity duration-200 ease-out motion-reduce:transition-none",
+              isSending && "opacity-65",
+            )}
             edgeState={edgeState}
             onSealEnd={completeSeal}
             contextMenu={contextMenu}
@@ -475,13 +469,18 @@ export function MessageBubble({
             {messageText}
           </UserTextBubble>
         ) : null}
-        {!showDeliveryStatus && showProcessingStatus ? (
+        {editor?.actions}
+        {isSending ? (
+          <span role="status" className="sr-only">
+            {t("message.delivery.sending")}
+          </span>
+        ) : !isFailed && showProcessingStatus ? (
           <span role="status" className="sr-only">
             {t("message.delivery.waiting")}
           </span>
         ) : null}
-        {showDeliveryStatus ? (
-            <div className="flex min-h-8 items-center justify-end gap-1.5 text-muted-foreground">
+        {isFailed ? (
+            <div className="flex min-h-6 items-center justify-end gap-1.5 text-muted-foreground">
               <UserDeliveryStatus
                 status={message.deliveryStatus}
                 errorKind={message.deliveryErrorKind}
@@ -554,10 +553,12 @@ interface UserTextCollapseLayout {
 interface UserTextBubbleProps {
   messageId: string;
   contentKey: string;
-  temporary: boolean;
-  showProcessingStatus: boolean;
-  edgeState: PendingEdgeState;
-  onSealEnd: () => void;
+  textEditor?: ReactNode;
+  bodyClassName: string;
+  temporary?: boolean;
+  sendingIndicator?: ReactNode;
+  edgeState?: PendingEdgeState;
+  onSealEnd?: () => void;
   contextMenu?: ReactNode;
   children: ReactNode;
 }
@@ -565,27 +566,30 @@ interface UserTextBubbleProps {
 function UserTextBubble({
   messageId,
   contentKey,
+  textEditor,
   temporary,
-  showProcessingStatus,
-  edgeState,
+  sendingIndicator,
+  bodyClassName,
+  edgeState = "solid",
   onSealEnd,
   contextMenu,
   children,
 }: UserTextBubbleProps) {
   const { t } = useTranslation();
   const viewport = useContext(DiffViewportContext);
-  const bubbleRef = useRef<HTMLParagraphElement>(null);
-  const contentRef = useRef<HTMLSpanElement>(null);
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const contentId = useId();
   const [layout, setLayout] = useState<UserTextCollapseLayout | null>(null);
   const [expandedForId, setExpandedForId] = useState<string | null>(null);
   const expanded = expandedForId === messageId;
-  const isCollapsible = layout?.collapsible ?? false;
+  const editing = textEditor != null;
+  const isCollapsible = !editing && (layout?.collapsible ?? false);
   const isCollapsed = isCollapsible && !expanded;
 
   useLayoutEffect(() => {
     const bubble = bubbleRef.current;
-    if (!bubble) return;
+    if (!bubble || editing) return;
     const scroller = viewport?.scroller.current ?? null;
 
     const measure = () => {
@@ -641,7 +645,7 @@ function UserTextBubble({
       observer?.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [contentKey, isCollapsible, messageId, viewport]);
+  }, [contentKey, editing, isCollapsible, messageId, viewport]);
 
   const toggleCollapsed = useCallback(() => {
     if (expanded) {
@@ -677,44 +681,41 @@ function UserTextBubble({
       data-user-text-bubble
       data-user-message-collapsible={isCollapsible ? "true" : undefined}
       data-user-message-collapsed={isCollapsed ? "true" : undefined}
-      className="relative ml-auto w-fit max-w-full min-w-0"
+      className="relative max-w-full min-w-0"
     >
       {contextMenu}
-      <p
+      {sendingIndicator}
+      <div
+        data-user-message-body
+        data-editing={editing ? "true" : undefined}
         ref={bubbleRef}
         id={isCollapsible ? contentId : undefined}
         data-theme-surface
         data-temporary-message={temporary ? "true" : undefined}
         data-pending-edge={edgeState !== "solid" ? edgeState : undefined}
         className={cn(
-          "relative ml-auto w-fit max-w-full min-w-0 rounded-floating px-4 py-2",
-          "text-left text-reading whitespace-pre-wrap [overflow-wrap:anywhere]",
-          temporary
-            ? "border border-dashed border-muted-foreground/40 bg-transparent"
-            : "user-message-surface bg-secondary/70",
-          showProcessingStatus && "user-message-surface-dashed",
+          "relative max-w-full min-w-0 rounded-floating px-4 py-2",
+          bodyClassName,
           isCollapsible && "user-message-collapsible",
         )}
       >
         <PendingEdgeOverlay state={edgeState} onSealEnd={onSealEnd} />
         {isCollapsible ? (
-          <span
+          <div
             data-user-message-clip
             data-state={isCollapsed ? "closed" : "open"}
             className={cn(
-              "user-message-collapsible-body block overflow-hidden",
+              "block overflow-hidden",
               isCollapsed && "user-message-collapsible-masked",
             )}
             style={clipHeight !== undefined ? { height: clipHeight } : undefined}
           >
-            <span ref={contentRef} className="block">
-              {children}
-            </span>
-          </span>
+            <div ref={contentRef}>{children}</div>
+          </div>
         ) : (
-          children
+          textEditor ?? children
         )}
-      </p>
+      </div>
       {isCollapsible ? (
         <>
           <div
@@ -843,34 +844,30 @@ function MessageMedia({
   edgeState = "solid",
   onSealEnd,
 }: {
-  media: UIMediaAttachment[];
+  media: LinkedAttachment[];
   align: "left" | "right";
   pending?: boolean;
   edgeState?: PendingEdgeState;
   onSealEnd?: () => void;
 }) {
   const inlineImages = useInlineImages();
-  if (media.length === 0) return null;
-  const images: UIImage[] = [];
   const seen = new Set<string>();
-  const videos: UIMediaAttachment[] = [];
-  const files: UIMediaAttachment[] = [];
+  const groups: Record<UIMediaAttachment["kind"], LinkedAttachment[]> = { image: [], video: [], file: [] };
   for (const item of media) {
-    const normalized = toMediaAttachment(item);
-    if (normalized.kind === "image") {
-      if (normalized.url && (inlineImages.has(normalized.url) || seen.has(normalized.url))) continue;
-      if (normalized.url) seen.add(normalized.url);
-      images.push({ url: normalized.url, name: normalized.name });
-    } else if (normalized.kind === "video") {
-      videos.push(normalized);
-    } else {
-      files.push(normalized);
+    const normalized = { ...toMediaAttachment(item), referenceId: item.referenceId };
+    if (normalized.kind === "image" && normalized.url) {
+      if (!item.referenceId && (inlineImages.has(normalized.url) || seen.has(normalized.url))) continue;
+      seen.add(normalized.url);
     }
+    groups[normalized.kind].push(normalized);
   }
-  if (images.length === 0 && videos.length === 0 && files.length === 0) return null;
-  const attachSealToImages = images.length > 0;
-  const attachSealToVideos = !attachSealToImages && videos.length > 0;
-  const attachSealToFiles = !attachSealToImages && !attachSealToVideos;
+  const { image: images, video: videos, file: files } = groups;
+  const first = images[0] ?? videos[0] ?? files[0];
+  if (!first) return null;
+  const tile = (item: LinkedAttachment, i: number) => (
+    <AttachmentTile key={`${item.kind}-${i}`} attachment={item} pending={pending} edgeState={edgeState}
+      onSealEnd={item === first ? onSealEnd : undefined} className={item.kind === "video" ? "my-0" : undefined} />
+  );
 
   return (
     <div
@@ -885,30 +882,13 @@ function MessageMedia({
           align={align}
           size={align === "left" ? "large" : "compact"}
           edgeState={edgeState}
-          onSealEnd={attachSealToImages ? onSealEnd : undefined}
+          onSealEnd={onSealEnd}
         />
       ) : null}
-      {videos.map((item, i) => (
-        <AttachmentTile
-          key={`video-${i}`}
-          attachment={item}
-          pending={pending}
-          edgeState={edgeState}
-          onSealEnd={attachSealToVideos && i === 0 ? onSealEnd : undefined}
-          className="my-0"
-        />
-      ))}
+      {videos.map(tile)}
       {files.length > 0 ? (
         <div className={cn("flex w-full min-w-0 flex-wrap items-start gap-2", align === "right" && "justify-end")}>
-          {files.map((item, i) => (
-            <AttachmentTile
-              key={`file-${i}`}
-              attachment={item}
-              pending={pending}
-              edgeState={edgeState}
-              onSealEnd={attachSealToFiles && i === 0 ? onSealEnd : undefined}
-            />
-          ))}
+          {files.map(tile)}
         </div>
       ) : null}
     </div>

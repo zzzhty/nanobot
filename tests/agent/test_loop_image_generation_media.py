@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
+from agent.session_helpers import make_agent_loop
 from nanobot.agent.image_queue import ImageQueue
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.image_generation import register_image_generation_tool
@@ -70,7 +71,7 @@ async def test_generate_image_does_not_attach_media_to_final_response(
     config.providers.openrouter.api_key = "sk-or-test"
     tools = ToolRegistry()
     register_image_generation_tool(config, tools, workspace=tmp_path)
-    loop = AgentLoop(
+    loop = make_agent_loop(
         bus=MessageBus(),
         provider=provider,
         workspace=tmp_path,
@@ -217,7 +218,7 @@ def _open_conversation(
     notes: list[tuple[str, tuple[str, ...]]] = []
     bus = MessageBus()
     bus.outbound_recorder = lambda msg: notes.append((str(msg.content or ""), tuple(msg.media or ())))
-    loop = AgentLoop(
+    loop = make_agent_loop(
         bus=bus,
         provider=provider,
         workspace=tmp_path,

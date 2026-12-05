@@ -1450,6 +1450,28 @@ describe("ThreadMessages", () => {
     expect(screen.queryByText("Thinking for 3m 35s")).not.toBeInTheDocument();
   });
 
+  it("replays CLI and MCP outcomes in trace order rather than completion order", () => {
+    const cliArgs = { name: "github", args: ["repo", "view"] };
+    const mcpArgs = { url: "https://example.com/" };
+    const traces = [`mcp_browser_navigate(${JSON.stringify(mcpArgs)})`, `run_cli_app(${JSON.stringify(cliArgs)})`];
+    render(<ThreadMessages messages={[
+      {
+        id: "tools", role: "tool", kind: "trace", content: traces[1], traces, createdAt: 1,
+        toolEvents: [
+          { call_id: "cli", name: "run_cli_app", arguments: cliArgs, phase: "error" },
+          { call_id: "page", name: "mcp_browser_navigate", arguments: mcpArgs, phase: "end" },
+        ],
+      },
+      { id: "answer", role: "assistant", content: "Finished checking", latencyMs: 2_000, createdAt: 2 },
+    ]} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Worked for 2s" }));
+    const lines = within(screen.getByTestId("agent-activity-content")).getAllByTestId("activity-line");
+    expect(lines.map(line => line.getAttribute("aria-label"))).toEqual([
+      "Opened example.com, Browser", "Could not use GitHub, repo view",
+    ]);
+  });
+
   it("folds final answer reasoning into the preceding activity timeline", () => {
     const messages: UIMessage[] = [
       {
@@ -2227,6 +2249,27 @@ describe("ThreadMessages", () => {
       ["a2", true],
       ["a3", true],
     ]);
+  });
+
+  it("replaces an older compaction notice without moving the fork divider", () => {
+    const messages: UIMessage[] = [
+      { id: "old", role: "assistant", content: "", kind: "compaction", createdAt: 1,
+        compaction: { id: "old", reason: "manual", phase: "succeeded" } },
+      { id: "user", role: "user", content: "continue", createdAt: 2 },
+    ];
+    const { rerender } = render(<ThreadMessages messages={messages} forkBoundaryMessageCount={1} />);
+    expect(screen.getByText("Manual compaction complete")).toBeVisible();
+
+    rerender(<ThreadMessages forkBoundaryMessageCount={1} messages={[...messages,
+      { id: "new", role: "assistant", content: "", kind: "compaction", createdAt: 3,
+        compaction: { id: "new", reason: "idle", phase: "started" } },
+    ]} />);
+    expect(screen.queryByText("Manual compaction complete")).not.toBeInTheDocument();
+    const prompt = screen.getByText("continue");
+    expect(screen.getByText("Forked from history").compareDocumentPosition(prompt)
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(prompt.compareDocumentPosition(screen.getByText("Automatically compacting context after inactivity"))
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("keeps compaction notices out of assistant fork selection", () => {

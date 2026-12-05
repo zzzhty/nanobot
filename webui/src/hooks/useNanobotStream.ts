@@ -6,7 +6,10 @@ import { useClient } from "@/providers/ClientProvider";
 import { hasPendingAgentActivity } from "@/lib/activity-timeline";
 import { ApiError, fetchWebuiThread, fetchWebuiThreadTraceDetail } from "@/lib/api";
 import { fetchLatestWebuiThread } from "@/lib/latest-thread-request";
-import { isImageRequestFailure } from "@/lib/model-request-failure";
+import { useTranslation } from "react-i18next";
+import { useToast } from "@/components/ui/toast";
+import { nonModelFailureLine } from "../../../packages/client-events/turn-failure";
+import { emptyFinalMessageKey, resolveModelRequestFailureCopy, isImageRequestFailure } from "@/lib/model-request-failure";
 import { persistedCanonicalRunState } from "@/lib/canonical-run-snapshot";
 import { historyContentSnapshot, sameHistoryContent } from "@/lib/thread-display-projection";
 import { webuiThreadCache } from "@/lib/webui-thread-cache";
@@ -135,6 +138,7 @@ export function useNanobotStream(
   /** Whether ``messages`` belongs to the current ``chatId`` after a session switch. */
   messagesReady: boolean;
   isStreaming: boolean;
+  stopPending: boolean;
   /** Unix epoch seconds when the current user turn started (WebSocket ``goal_status``). */
   runStartedAt: number | null;
   retryStatus: RetryStatus | null;
@@ -160,7 +164,10 @@ export function useNanobotStream(
   dismissStreamError: () => void;
 } {
   const { client, getToken } = useClient();
+  const { i18n } = useTranslation();
+  const showToast = useToast();
   const historyKey = history?.key ?? null;
+  const historyChatId = historyKey?.startsWith("websocket:") ? historyKey.slice("websocket:".length) : null;
   const temporary = history?.temporary === true;
   const messageCache = history?.cache;
   const [initialTranscript] = useState(() => createTranscript(initialMessages,
@@ -172,6 +179,14 @@ export function useNanobotStream(
   const refreshHistory = useCallback(() => setRefreshSeq((value) => value + 1), []);
   const [runState, setRunState] = useState(() => chatId ? client.getRunState(chatId) : null);
   const isStreaming = runState?.active ?? false;
+  const [stopPending, setStopPending] = useState(false);
+  const stopTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearStop = useCallback(() => {
+    if (stopTimer.current !== null) clearTimeout(stopTimer.current);
+    stopTimer.current = null;
+    setStopPending(false);
+  }, []);
+  useEffect(() => { clearStop(); return clearStop; }, [chatId, client, clearStop]);
   const runStartedAt = runState?.startedAt ?? null;
   const historyRunGenerationRef = useRef({ chatId, generation: chatId ? client.getRunGeneration(chatId) : 0 });
   if (historyRunGenerationRef.current.chatId !== chatId) {
@@ -380,6 +395,7 @@ export function useNanobotStream(
       if (runChatId !== chatId) return;
       setRunState(state);
       if (state.active) return;
+      clearStop();
       flushPendingStreamEvents();
       setMessages((prev) => {
         const settled = prev.map((message) => (
@@ -392,7 +408,7 @@ export function useNanobotStream(
         return settled;
       });
     });
-  }, [chatId, client, clearActivitySegment, flushPendingStreamEvents, setMessages]);
+  }, [chatId, client, clearStop, flushPendingStreamEvents, setMessages]);
 
   // Reset local state when switching chats. Do not reset on every
   // ``initialMessages`` update: a brand-new chat can receive an empty/404
@@ -459,20 +475,66 @@ export function useNanobotStream(
     if (!client.getRunState(chatId)?.active) setRetryStatus(null);
   }, [chatId, client]);
 
+  const reconnectBoundary = useRef<{ owner: ThreadTranscript; revision: number } | null>(null);
+  const invalidatedRead = useRef<{ owner: ThreadTranscript; read: ThreadRead } | null>(null);
+  const resetHistory = useCallback(() => {
+    drainStreamEvents();
+    cancelOlderRead();
+    const owner = new ThreadTranscript();
+    transcriptRef.current = owner;
+    // A live tail can arrive before React starts the replacement HTTP read.
+    // Its baseline is the empty transcript at the ordered WS boundary.
+    invalidatedRead.current = { owner, read: owner.begin("initial") };
+    setMessages(owner.messages);
+    setExecSourceMessages(owner.messages);
+    setLiveInputs(null);
+    setRetryStatus(null);
+    setRecoveryState(null);
+    setGoalState(undefined);
+    setStreamError(null);
+    return owner;
+  }, [cancelOlderRead, drainStreamEvents, setMessages]);
+  const invalidateHistory = useCallback(() => {
+    resetHistory();
+    refreshHistory();
+  }, [resetHistory, refreshHistory]);
+
+  useEffect(() => {
+    if (chatId || !historyChatId) return;
+    return client.onChat(historyChatId, (event) => {
+      if (event.event === "history_invalidated") invalidateHistory();
+    });
+  }, [chatId, client, historyChatId, invalidateHistory]);
+
   useEffect(() => {
     if (!historyKey) return;
-    const owner = transcriptRef.current;
     const controller = new AbortController();
     const generation = chatId ? client.getRunGeneration(chatId) : 0;
     let disposed = false;
     let superseded = false;
     let publishing = false;
+    const startRevision = transcriptRef.current.liveRevision;
     const install = (body: Awaited<ReturnType<typeof fetchWebuiThread>>, ownRead: boolean, seed = false) => {
-      if (disposed || (ownRead && superseded) || transcriptRef.current !== owner) return;
+      if (disposed || (ownRead && (superseded || transcriptRef.current !== readOwner))) return;
       flushPendingStreamEvents();
-      const decision = ownRead ? read : owner.begin(seed ? "initial" : "latest");
+      const previous = transcriptRef.current;
+      const pageGeneration = body?.page?.history_generation;
+      const changed = pageGeneration && previous.paging.historyGeneration && pageGeneration !== previous.paging.historyGeneration;
+      const owner = changed ? resetHistory() : previous;
+      const decision = invalidatedRead.current?.owner === owner ? invalidatedRead.current.read
+        : ownRead ? read : owner.begin(seed ? "initial" : "latest");
       const canonical = body ? persistedCanonicalRunState(body) : null;
       const accepted = owner.accept(body, decision);
+      if (changed && accepted) {
+        // The response identifies the replacement; it is not the WS ordering boundary.
+        // Replay only newer contributions, against the page's installed receipts.
+        const boundary = reconnectBoundary.current;
+        previous.replayLiveAfter(boundary?.owner === previous ? boundary.revision : startRevision, owner);
+      }
+      if (accepted) {
+        invalidatedRead.current = null;
+        reconnectBoundary.current = null;
+      }
       // Commit the received owner before cache listeners/ledger callbacks can reenter.
       setMessages(owner.messages);
       setExecSourceMessages(owner.messages);
@@ -494,10 +556,11 @@ export function useNanobotStream(
       }
     };
     const cached = webuiThreadCache.get(historyKey);
-    if (cached && owner.paging.version === 0) install(cached, false, true);
+    if (cached && transcriptRef.current.paging.version === 0) install(cached, false, true);
     // A restored projection or cached seed already has history. Revalidate it
     // as latest so a safe disjoint window can replace its durable baseline.
-    const read = owner.begin(owner.paging.version > 0 ? "latest" : "initial");
+    const readOwner = transcriptRef.current;
+    const read = readOwner.begin(readOwner.paging.version > 0 ? "latest" : "initial");
     publishHistory();
     const unsubscribe = webuiThreadCache.subscribe(historyKey, (body) => {
       if (publishing) return;
@@ -509,12 +572,12 @@ export function useNanobotStream(
     void fetchLatestWebuiThread(client, getToken(), historyKey, controller.signal)
       .then((body) => install(body, true))
       .catch((error: unknown) => {
-        if (disposed || superseded || controller.signal.aborted || transcriptRef.current !== owner) return;
+        if (disposed || superseded || controller.signal.aborted || transcriptRef.current !== readOwner) return;
         if (error instanceof ApiError && error.status === 404) install(null, true);
-        else { owner.finishRead(read, (error as Error).message); publishHistory(); }
+        else { readOwner.finishRead(read, (error as Error).message); publishHistory(); }
       });
     return () => { disposed = true; controller.abort(); cancelOlderRead(); unsubscribe(); };
-  }, [cancelOlderRead, chatId, client, flushPendingStreamEvents, getToken, historyKey, messageCache, publishHistory, reconcileCanonical, refreshSeq, setMessages, settleFragment]);
+  }, [cancelOlderRead, chatId, client, flushPendingStreamEvents, getToken, historyKey, messageCache, publishHistory, reconcileCanonical, refreshSeq, resetHistory, setMessages, settleFragment]);
 
   const loadOlder = useCallback(async () => {
     const owner = transcriptRef.current;
@@ -531,6 +594,13 @@ export function useNanobotStream(
           before: operation.read.before!, limit: 120, signal: controller.signal,
         });
         if (olderReadRef.current !== operation || transcriptRef.current !== owner) return;
+        if (body?.page?.history_generation && owner.paging.historyGeneration && body.page.history_generation !== owner.paging.historyGeneration) {
+          // A non-latest page cannot replace the current owner's baseline.
+          owner.finishRead(operation.read);
+          publishHistory();
+          refreshHistory();
+          return;
+        }
         flushPendingStreamEvents();
         const previousContent = historyContentSnapshot(owner.messages, owner.paging.forkBoundaryMessageCount);
         const accepted = owner.accept(body, operation.read);
@@ -556,7 +626,7 @@ export function useNanobotStream(
     } finally {
       if (olderReadRef.current === operation) olderReadRef.current = null;
     }
-  }, [chatId, client, flushPendingStreamEvents, getToken, historyKey, messageCache, publishHistory, setMessages, settleFragment]);
+  }, [chatId, client, flushPendingStreamEvents, getToken, historyKey, messageCache, publishHistory, refreshHistory, setMessages, settleFragment]);
 
   useEffect(() => {
     const bridging = transcriptRef.current.hasPendingFragmentGap;
@@ -585,6 +655,9 @@ export function useNanobotStream(
         setMessages(owner.messages);
         setExecSourceMessages(owner.messages);
         return { ref, events: detail.events };
+      }).catch((error: unknown) => {
+        if (transcriptRef.current !== owner) return null;
+        throw error;
       }).finally(() => ownerRequests.delete(id));
       ownerRequests.set(id, request);
       return request;
@@ -597,7 +670,23 @@ export function useNanobotStream(
 
     // A request may start before its acceptance frame reaches this tab.
     const startedInputs = new Set<string>();
+    const notifyFailure = (failure: { failure_kind?: string; failure_error_kind?: string }) => {
+      const emptyFinal = emptyFinalMessageKey(failure.failure_error_kind);
+      const message = failure.failure_kind === "model"
+        ? emptyFinal ? i18n.t(emptyFinal) : resolveModelRequestFailureCopy({ errorKind: failure.failure_error_kind }, i18n.t).title
+        : nonModelFailureLine(failure.failure_kind, i18n.resolvedLanguage ?? i18n.language);
+      showToast?.({ tone: "error", message });
+    };
     const handle = (ev: InboundEvent) => {
+      if (ev.event === "history_invalidated") {
+        startedInputs.clear();
+        invalidateHistory();
+        return;
+      }
+      if (ev.event === "turn_failure_notice") {
+        notifyFailure(ev);
+        return;
+      }
       if (ev.event === "error") {
         if (ev.detail === "message_too_big") {
           applyStreamError({
@@ -778,6 +867,7 @@ export function useNanobotStream(
           setGoalState(ev.goal_state);
         }
         setRetryStatus(null);
+        if (ev.outcome === "failed" && ev.failure_kind !== "model") notifyFailure(ev);
         const modelRequestFailed = ev.outcome === "failed" && ev.failure_kind === "model";
         const failureAttempts =
           typeof ev.failure_attempts === "number"
@@ -873,7 +963,13 @@ export function useNanobotStream(
     };
 
     const unsubStatus = client.onStatus((status) => {
-      if (status !== "open") setLiveInputs(null);
+      if (status !== "open") {
+        clearStop();
+        setLiveInputs(null);
+        flushPendingStreamEvents();
+        const owner = transcriptRef.current;
+        reconnectBoundary.current = { owner, revision: owner.liveRevision };
+      }
     });
     const unsub = client.onTranscript(chatId, handle);
     return () => {
@@ -897,13 +993,17 @@ export function useNanobotStream(
     chatId,
     closeActiveAssistantStream,
     client,
+    clearStop,
     clearActivitySegment,
     drainStreamEvents,
     flushPendingStreamEvents,
     isSideChannelEvent,
+    i18n,
+    showToast,
     onTurnEnd,
     onStreamDetach,
     messageCache,
+    invalidateHistory,
     enqueueStreamEvent,
     setMessages,
   ]);
@@ -986,7 +1086,7 @@ export function useNanobotStream(
         : wireMedia?.length
           ? client.sendAttachments(chatId, outboundContent, wireMedia, clientOptions)
           : undefined;
-      if (!delivery) client.sendMessage(chatId, outboundContent, undefined, clientOptions);
+      if (!delivery && client.sendMessage(chatId, outboundContent, undefined, clientOptions) === false) return null;
       // Every caller may keep this promise to retain its draft until accepted.
       // Also observe it here for queued/landing sends without an active composer.
       void delivery?.catch(() => {});
@@ -996,21 +1096,13 @@ export function useNanobotStream(
   );
 
   const stop = useCallback(() => {
-    if (!chatId) return;
-    flushPendingStreamEvents();
-    setLiveInputs(null);
-    setRetryStatus(null);
-    setMessages((prev) => {
-      const settled = prev.map((m) => ({ ...m, isStreaming: false }));
-      const projection = resetThreadProjectionCursor(transcriptRef.current.projection, settled);
-      const modelRequests = new Map(projection.modelRequests);
-      for (const [turn, snapshot] of modelRequests) modelRequests.set(turn, { ...snapshot, ended: true });
-      transcriptRef.current.projection = { ...projection, modelRequests };
-      return settled;
-    });
-    client.finishRunLocally(chatId);
-    client.sendMessage(chatId, "/stop");
-  }, [chatId, clearActivitySegment, client, flushPendingStreamEvents, setMessages]);
+    if (!chatId || client.status !== "open" || stopTimer.current !== null || !client.getRunState(chatId).active) return;
+    if (!client.sendMessage(chatId, "/stop")) return;
+    // The command is fire-and-forget. Allow retry if no terminal update arrives,
+    // but never retire the run or advance its queue on a local timer.
+    stopTimer.current = setTimeout(clearStop, 5_000);
+    setStopPending(true);
+  }, [chatId, client, clearStop]);
 
   const transcribeAudio = useCallback(
     (dataUrl: string, options?: { durationMs?: number }) =>
@@ -1053,6 +1145,7 @@ export function useNanobotStream(
     messagesKey: messageScope.historyKey ?? messageScope.chatId,
     messagesReady: messageScope.chatId === chatId && messageScope.historyKey === historyKey && messageScope.client === client,
     isStreaming,
+    stopPending,
     runStartedAt,
     retryStatus,
     goalState,

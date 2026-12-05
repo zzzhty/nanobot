@@ -58,6 +58,8 @@ RULES = (
     (("scripts/check_client_import_boundaries.*",), WEBUI | TUI, "shared client import boundary checker"),
     (("nanobot/command/locales/*.json",), PYTHON | WEBUI | TUI | DOCKER, "shared slash command translations"),
     (("packages/client-events/*",), WEBUI | TUI | DOCKER, "shared client event protocol"),
+    (("webui/browser/*.spec.ts", "webui/test-timings.json"), WEBUI,
+     "Playwright tests or shard weights; not production bundle inputs"),
     (("webui/*", "nanobot/channels/*/webui/*", "nanobot/channels/*/tests/webui/*"),
      WEBUI | DOCKER, "WebUI source or embedded channel frontend"),
     (("tui/scripts/package-release.py", "tui/scripts/release-notices.ts", "tui/scripts/prepare-target.ts",
@@ -100,7 +102,7 @@ RULES = (
       "tests/utils/test_atomic*", "tests/utils/test_file_io*", "tests/test_process*",
       "tests/test_runtime*", "scripts/verify_*", "scripts/release_*",
       ".github/release-signing-requirements.*"), PYTHON | NATIVE, "lifecycle or installed-release verification"),
-    (("tests/*.py", "conftest.py", "scripts/*.py"), PYTHON, "Python tests or tooling"),
+    (("tests/*.py", "conftest.py", "scripts/*.py", "scripts/tool-http-ruff.toml"), PYTHON, "Python tests or tooling"),
 )
 
 

@@ -345,6 +345,11 @@ export interface AutomationUpdatePayload {
   };
 }
 
+export interface SessionDeleteItem {
+  key: string;
+  label: string;
+}
+
 export interface SessionDeleteResult {
   deleted: boolean;
   blocked_by_automations?: boolean;
@@ -489,6 +494,8 @@ export interface UIFileEdit {
   error?: string;
   pending?: boolean;
   diff?: UIFileDiff;
+  /** On completion: omitted for an exact first edit; null when the turn delta is unavailable. */
+  turn_diff?: { added: number; deleted: number; diff?: UIFileDiff } | null;
 }
 
 export type CodexFastMode = boolean | "ultrafast";
@@ -504,7 +511,25 @@ export interface ModelOptionsCapability {
   codex_fast_mode?: { default: CodexFastMode; ultrafast_supported?: boolean };
 }
 
+export interface ActiveDialogueRow {
+  key: string;
+  sequence: number;
+  viewed_until_ms: number;
+  active_until_ms: number;
+  queued: boolean;
+  unread: boolean;
+  running: boolean;
+  recovery: boolean;
+}
+
+export interface ActiveDialogueIntent {
+  viewed?: true;
+  queued?: boolean;
+  unread?: boolean;
+}
+
 export interface ChatSummary {
+  archived?: boolean;
   /** Server-side session key, e.g. ``websocket:abcd-...``. */
   key: string;
   /** Local channel + chat_id parts derived from ``key`` for convenience. */
@@ -512,6 +537,8 @@ export interface ChatSummary {
   chatId: string;
   createdAt: string | null;
   updatedAt: string | null;
+  /** Latest visible message or display thread activity; never a visit or metadata write. */
+  conversationActivityMs?: number | null;
   title?: string;
   preview: string;
   /** Model preset persisted for this session; null means it still follows the global default. */
@@ -569,6 +596,7 @@ export interface WorkspacesPayload {
   recent_projects?: ProjectDirectory[];
   favorite_projects?: ProjectDirectory[];
   host?: { name: string; platform: string };
+  locations?: { home: string; desktop: string | null; drives: (ProjectDirectory & { fixed: boolean })[] };
   controls: {
     can_change_project: boolean;
     can_browse_directories?: boolean;
@@ -604,7 +632,6 @@ export interface SidebarViewState {
 export interface SidebarStatePayload {
   schema_version: number;
   pinned_keys: string[];
-  archived_keys: string[];
   session_order: string[];
   title_overrides: Record<string, string>;
   project_name_overrides: Record<string, string>;
@@ -751,7 +778,42 @@ export interface SandboxCheck {
   supported_backend: "bwrap" | "seatbelt" | null;
 }
 
-export interface SettingsPayload {
+export interface RestartState {
+  requires_restart: boolean;
+  restart_required_sections: string[];
+  restart_required_reasons: string[];
+}
+
+interface UsageCounters {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cache_read_observed_input_tokens: number;
+  cache_write_observed_input_tokens: number;
+  cache_miss_tokens?: number;
+  cache_unknown_tokens?: number;
+  total_tokens: number;
+  requests: number;
+}
+
+interface UsageDetails {
+  reported_tokens: number;
+  estimated_tokens: number;
+  reported_requests: number;
+  estimated_requests: number;
+  successful_requests: number;
+  failed_requests: number;
+  generation_ms: number;
+  measured_output_tokens: number;
+  ttft_ms: number;
+  timed_requests: number;
+  duration_ms: number;
+}
+
+type DailyUsage = UsageCounters & Partial<UsageDetails>;
+
+export interface SettingsPayload extends RestartState {
   runtime_config?: Record<string, RuntimeConfigValue>;
   surface?: RuntimeSurface;
   runtime_surface?: RuntimeSurface;
@@ -934,55 +996,9 @@ export interface SettingsPayload {
     };
   };
   usage?: {
-    days: Array<{
+    days: Array<DailyUsage & {
       date: string;
-      input_tokens: number;
-      output_tokens: number;
-      cache_read_tokens: number;
-      cache_write_tokens: number;
-      cache_read_observed_input_tokens: number;
-      cache_write_observed_input_tokens: number;
-      cache_miss_tokens?: number;
-      cache_unknown_tokens?: number;
-      total_tokens: number;
-      reported_tokens?: number;
-      estimated_tokens?: number;
-      requests: number;
-      reported_requests?: number;
-      estimated_requests?: number;
-      successful_requests?: number;
-      failed_requests?: number;
-      generation_ms?: number;
-      measured_output_tokens?: number;
-      ttft_ms?: number;
-      timed_requests?: number;
-      duration_ms?: number;
-      sources?: Record<
-        "user" | "api" | "cron" | "dream" | "system" | string,
-        {
-          input_tokens: number;
-          output_tokens: number;
-          cache_read_tokens: number;
-          cache_write_tokens: number;
-          cache_read_observed_input_tokens: number;
-          cache_write_observed_input_tokens: number;
-          cache_miss_tokens?: number;
-          cache_unknown_tokens?: number;
-          total_tokens: number;
-          reported_tokens?: number;
-          estimated_tokens?: number;
-          requests: number;
-          reported_requests?: number;
-          estimated_requests?: number;
-          successful_requests?: number;
-          failed_requests?: number;
-          generation_ms?: number;
-          measured_output_tokens?: number;
-          ttft_ms?: number;
-          timed_requests?: number;
-          duration_ms?: number;
-        }
-      >;
+      sources?: Record<string, DailyUsage>;
     }>;
     revision?: string;
     range_start?: string;
@@ -1001,31 +1017,7 @@ export interface SettingsPayload {
     cache_read_tokens_30d?: number;
     cache_read_observed_input_tokens_30d?: number;
     cache_read_rate_30d?: number | null;
-    providers_30d?: Array<{
-      provider: string;
-      model: string;
-      input_tokens: number;
-      output_tokens: number;
-      cache_read_tokens: number;
-      cache_write_tokens: number;
-      cache_read_observed_input_tokens: number;
-      cache_write_observed_input_tokens: number;
-      cache_miss_tokens?: number;
-      cache_unknown_tokens?: number;
-      total_tokens: number;
-      reported_tokens: number;
-      estimated_tokens: number;
-      requests: number;
-      successful_requests: number;
-      failed_requests: number;
-      reported_requests: number;
-      estimated_requests: number;
-      generation_ms: number;
-      measured_output_tokens: number;
-      ttft_ms: number;
-      timed_requests: number;
-      duration_ms: number;
-    }>;
+    providers_30d?: Array<UsageCounters & UsageDetails & { provider: string; model: string }>;
     model_days_30d?: Array<{
       date: string;
       provider: string;
@@ -1064,8 +1056,6 @@ export interface SettingsPayload {
     exec_path_prepend_set: boolean;
     exec_path_append_set: boolean;
   };
-  requires_restart: boolean;
-  restart_required_sections?: Array<"runtime" | "browser" | "image">;
   version?: {
     current: string;
     commit?: string | null;
@@ -1234,14 +1224,14 @@ export interface NanobotChannelInstanceInfo {
 
 export type ChannelRuntimeStatus = "running" | "starting" | "failed" | "stopped" | string;
 
-export interface NanobotFeaturesPayload {
+export interface NanobotFeaturesPayload extends Partial<RestartState> {
   features: NanobotFeatureInfo[];
   enabled_count: number;
-  requires_restart?: boolean;
   last_action?: {
     ok: boolean;
     message: string;
     enabled?: boolean;
+    hot_reload?: boolean;
   };
 }
 
@@ -1331,6 +1321,7 @@ export interface McpPresetInfo {
   transport: "stdio" | "streamableHttp" | "sse" | "oauth" | string;
   auth?: "oauth" | null;
   use_proxy?: boolean;
+  proxy_apply_status?: "applying" | "applied" | "failed";
   requires: string;
   note: string;
   install_supported: boolean;
@@ -1363,7 +1354,7 @@ type McpOAuthFlowStatus =
   | "failed"
   | "cancelled";
 
-export interface McpOAuthFlowPayload {
+export interface McpOAuthFlowPayload extends Partial<RestartState> {
   flow_id: string;
   name: string;
   status: McpOAuthFlowStatus;
@@ -1378,12 +1369,11 @@ export interface McpOAuthFlowPayload {
   };
 }
 
-export interface McpPresetsPayload {
+export interface McpPresetsPayload extends Partial<RestartState> {
   plugin_server_icons?: Record<string, McpServerIcon[]>;
   presets: McpPresetInfo[];
   proxy_configured?: boolean;
   installed_count: number;
-  requires_restart?: boolean;
   hot_reload?: {
     ok: boolean;
     message: string;
@@ -1433,10 +1423,7 @@ export interface ChannelConfigurePayload {
   nanobot_features?: NanobotFeaturesPayload;
 }
 
-export interface ModelConfigurationCreate {
-  name: string;
-  provider: string;
-  model: string;
+export interface ModelGenerationSettings {
   maxTokens?: number;
   contextWindowTokens?: number;
   temperature?: number;
@@ -1449,21 +1436,17 @@ export interface ModelConfigurationCreate {
   extraBody?: string;
 }
 
-export interface ModelConfigurationUpdate {
+export interface ModelConfigurationCreate extends ModelGenerationSettings {
+  name: string;
+  provider: string;
+  model: string;
+}
+
+export interface ModelConfigurationUpdate extends ModelGenerationSettings {
   name: string;
   newName?: string;
   provider?: string;
   model?: string;
-  maxTokens?: number;
-  contextWindowTokens?: number;
-  temperature?: number;
-  reasoningEffort?: string | null;
-  codexFastMode?: CodexFastMode | null;
-  supportsImages?: boolean;
-  api?: ModelAPIConfig | null;
-  extraHeaders?: string;
-  extraQuery?: string;
-  extraBody?: string;
 }
 
 export interface ProviderSettingsUpdate {
@@ -1568,6 +1551,7 @@ interface InboundTurnMetadata {
 }
 
 export type InboundEvent =
+  | { event: "history_invalidated"; chat_id: string }
   | { event: "subagent_task"; chat_id: string; task: SubagentTaskSnapshot }
   | { event: "ready"; chat_id: string; client_id: string; upload?: unknown }
   | {
@@ -1740,6 +1724,8 @@ export type InboundEvent =
       scope?: "metadata" | "thread" | string;
       workspace_scope?: WorkspaceScopePayload;
     }
+  | { event: "sessions_changed" }
+  | { event: "active_dialogues"; rows: ActiveDialogueRow[] }
   | {
       event: "sidebar_state_updated";
       state: SidebarStatePayload;
@@ -1805,25 +1791,8 @@ export type ThreadProjectionEvent = Extract<
  */
 export type OutboundMedia = import("../../../packages/client-events/attachments").DraftAttachment;
 
-export interface OutboundCliAppMention {
-  name: string;
-  display_name?: string;
-  category?: string;
-  entry_point?: string;
-  logo_url?: string | null;
-  brand_color?: string | null;
-}
-
-export interface OutboundMcpPresetMention {
-  name: string;
-  display_name?: string;
-  category?: string;
-  transport?: string;
-  status?: string;
-  configured?: boolean;
-  logo_url?: string | null;
-  brand_color?: string | null;
-}
+export type OutboundCliAppMention = UICliAppAttachment;
+export type OutboundMcpPresetMention = UIMcpPresetAttachment;
 
 export interface WebuiThreadRecordRange {
   turn: number;
@@ -1913,6 +1882,8 @@ export type Outbound =
   | { type: "fork_chat"; source_chat_id: string; before_user_index: number; title?: string; request_id?: string }
   | { type: "attach"; chat_id: string }
   | { type: "set_sidebar_state"; state: SidebarStatePayload }
+  | { type: "get_active_dialogues" }
+  | ({ type: "update_active_dialogue"; key: string } & ActiveDialogueIntent)
   | { type: "discard_temporary_chat"; chat_id: string }
   | { type: "set_workspace_scope"; chat_id: string; workspace_scope: WorkspaceScopePayload }
   | { type: "transcribe_audio"; request_id: string; data_url: string; duration_ms?: number }

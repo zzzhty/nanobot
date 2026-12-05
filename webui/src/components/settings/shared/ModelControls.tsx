@@ -1,11 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
-import {
-  Check,
-  CircleAlert,
-  Hexagon,
-  Pencil,
-  Plus,
-} from "lucide-react";
+import { Check, CircleAlert, Hexagon, Pencil, Plus } from "@/icons";
 import { useTranslation } from "react-i18next";
 
 import { SkeletonStatus } from "@/components/settings/shared/SkeletonStatus";
@@ -15,7 +9,7 @@ import { ComboboxOption, useComboboxNavigation } from "@/components/ui/combobox"
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SearchInput } from "@/components/ui/input";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
-import { useLogoFallback } from "@/hooks/useLogoFallback";
+import { ProviderValueLogo } from "@/components/settings/shared/ProviderIcon";
 import { useProviderModelCatalog } from "@/hooks/useProviderModelCatalog";
 import { formatContextWindow } from "@/lib/model-context-format";
 import { providerBrand } from "@/lib/provider-brand";
@@ -27,6 +21,7 @@ export { formatContextWindow, formatModelContextWindow } from "@/lib/model-conte
 
 const DEFERRED_MODEL_LIST_PROVIDERS = new Set([
   "aihubmix",
+  "aimlapi_gateway",
   "atomic_chat",
   "byteplus",
   "byteplus_coding_plan",
@@ -591,11 +586,6 @@ export function ProviderPickerIcon({
   showBrandLogos: boolean;
   unconfigured?: boolean;
 }) {
-  const brand = providerBrand(provider);
-  const Icon = PROVIDER_ICONS[provider] ?? Hexagon;
-  const { logoUrl, logoLoaded, onLogoError, onLogoLoad } = useLogoFallback(brand?.logoUrls);
-  const isLogoTile = brand?.logoLayout === "tile" && logoUrl === brand.logoUrl;
-
   if (unconfigured) {
     return (
       <span
@@ -603,68 +593,22 @@ export function ProviderPickerIcon({
         className="grid h-5 w-5 shrink-0 place-items-center text-amber-700 dark:text-amber-200"
         aria-hidden
       >
-        <CircleAlert className="h-4 w-4" strokeWidth={1.8} />
+        <CircleAlert className="h-4 w-4" />
       </span>
     );
   }
 
-  if (showBrandLogos && logoUrl) {
-    return (
-      <span
-        data-testid={`provider-picker-logo-${provider}`}
-        className={cn(
-          "grid h-5 w-5 shrink-0 place-items-center overflow-hidden rounded-md",
-          logoLoaded ? (isLogoTile ? "bg-transparent" : "bg-white") : "bg-muted",
-        )}
-        aria-hidden
-      >
-        <span
-          className={cn(
-            "col-start-1 row-start-1 grid h-full w-full place-items-center rounded-md text-[7.5px] font-semibold text-white",
-            logoLoaded ? "opacity-0" : "opacity-100",
-          )}
-          style={{ backgroundColor: brand?.color }}
-        >
-          {brand?.initials}
-        </span>
-        <img
-          src={logoUrl}
-          alt=""
-          decoding="async"
-          loading="lazy"
-          referrerPolicy="no-referrer"
-          draggable={false}
-          className={cn(
-            "col-start-1 row-start-1 object-contain",
-            isLogoTile ? "h-5 w-5" : "h-3.5 w-3.5",
-            logoLoaded ? "opacity-100" : "opacity-0",
-          )}
-          onLoad={onLogoLoad}
-          onError={onLogoError}
-        />
-      </span>
-    );
+  if (showBrandLogos && providerBrand(provider)) {
+    return <ProviderValueLogo provider={provider} surface="provider-picker" />;
   }
 
-  if (showBrandLogos && brand) {
-    return (
-      <span
-        data-testid={`provider-picker-logo-fallback-${provider}`}
-        className="grid h-5 w-5 shrink-0 place-items-center rounded-md text-[7.5px] font-semibold text-white"
-        style={{ backgroundColor: brand.color }}
-        aria-hidden
-      >
-        {brand.initials}
-      </span>
-    );
-  }
-
+  const Icon = PROVIDER_ICONS[provider] ?? Hexagon;
   return (
     <span
       className="grid h-5 w-5 shrink-0 place-items-center rounded-md bg-muted text-muted-foreground"
       aria-hidden
     >
-      <Icon className="h-3 w-3" strokeWidth={2} />
+      <Icon className="h-3 w-3" />
     </span>
   );
 }

@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -7,6 +8,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from agent.session_helpers import make_agent_loop
+from nanobot.agent.context import ContextBuilder
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.subagent_status import SubagentStatus
 from nanobot.agent.tools.context import current_request_context
@@ -34,7 +37,7 @@ def _make_loop(
     provider.estimate_prompt_tokens.return_value = (10_000, "test")
     provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="ok", tool_calls=[]))
     provider.generation.max_tokens = 4096
-    loop = AgentLoop(
+    loop = make_agent_loop(
         bus=bus,
         provider=provider,
         workspace=tmp_path,
@@ -93,7 +96,6 @@ def _make_fake_compact(
         key: str,
         *,
         runtime,
-        max_suffix: int = 8,
         trigger: str = "policy",
         events=NO_EVENTS,
         reason=None,
@@ -126,6 +128,19 @@ async def _drain_background_tasks(loop: AgentLoop) -> None:
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     await asyncio.sleep(0)
+
+
+async def test_live_ttl_gates_idle_scans_without_restarting_the_loop(tmp_path):
+    loop = _make_loop(tmp_path, session_ttl_minutes=0)
+    saved = Config()
+    paths = frozenset({"agents.defaults.session_ttl_minutes"})
+    activity = AsyncMock(return_value=[])
+    loop.sessions.state.list_session_activity = activity
+    for ttl, expected_scans in [(0, 0), (5, 1), (0, 1), (1, 2)]:
+        saved.agents.defaults.session_ttl_minutes = ttl
+        assert loop.settings_store.apply_config(saved, paths) == paths
+        await loop._check_expired_sessions_if_due()
+        assert activity.await_count == expected_scans
 
 
 async def test_heartbeat_idle_compaction_persists_summary_without_channel_notices(tmp_path):
@@ -346,6 +361,7 @@ class TestIdleScanThrottling:
         provider.get_default_model.return_value = "test-model"
         loop = AgentLoop.from_config(
             config,
+            context_builder=ContextBuilder(config.workspace_path),
             tool_registry=ToolRegistry(),
             provider=provider,
         )
@@ -368,6 +384,43 @@ class TestIdleScanThrottling:
         await loop._check_expired_sessions_if_due()
 
         assert loop.auto_compact.check_expired.call_count == 2
+
+
+async def test_idle_scan_leaves_foreground_session_operations_runnable(tmp_path, monkeypatch):
+    loop = _make_loop(tmp_path)
+    state = loop.sessions.state
+    store = loop.sessions._store
+    session = await state.get("websocket:active")
+    entered, release = threading.Event(), threading.Event()
+    list_activity = store.list_session_activity
+
+    def paused_scan():
+        with store.transaction(write=False):
+            rows = list_activity()
+            entered.set()
+            assert release.wait(10)
+            return rows
+
+    monkeypatch.setattr(store, "list_session_activity", paused_scan)
+
+    async def foreground():
+        version = await state.project_history(session.key, lambda history: history.session_version)
+        assert version == (session.generation, session.revision)
+        await state.get("cli:other")
+        assert {row["key"] for row in await state.list_sessions()} == {session.key, "cli:other"}
+
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(loop.auto_compact.check_expired(loop.schedule_background, loop.runtime_for_session))
+            try:
+                assert await asyncio.to_thread(entered.wait, 3)
+                work = tasks.create_task(foreground())
+                done, _ = await asyncio.wait([work], timeout=3)
+                assert work in done, "foreground operations waited for the background scan"
+            finally:
+                release.set()
+    finally:
+        await loop.aclose()
 
 
 class TestAutoCompact:
@@ -699,8 +752,10 @@ class TestAutoCompactEdgeCases:
         await loop.auto_compact._archive("cli:test", runtime=loop.llm_runtime())
 
         session_after = loop.sessions.get_or_create("cli:test")
-        assert len(session_after.messages) == 13
-        assert session_after.get_history(max_messages=12) == []
+        assert session_after.messages == session.messages
+        assert len(session_after.get_history()) == 12
+        assert session_after.last_archived == 0
+        assert "_last_summary" not in session_after.metadata
 
         await loop.aclose()
 
@@ -857,12 +912,14 @@ class TestProactiveAutoCompact:
         healthy.add_message("user", "keep me")
         loop.sessions.save(healthy)
 
-        original_list = loop.sessions.list_sessions
-        def delete_after_listing():
-            rows = original_list()
-            loop.sessions.delete_session(removed.key)
+        original_list = loop.sessions.state.list_session_activity
+
+        async def delete_after_listing():
+            rows = await original_list()
+            await loop.sessions.state.delete(removed.key)
             return rows
-        monkeypatch.setattr(loop.sessions.state, "list_sessions", AsyncMock(side_effect=delete_after_listing))
+
+        monkeypatch.setattr(loop.sessions.state, "list_session_activity", delete_after_listing)
 
         async def idle_once():
             loop._running = False
@@ -871,6 +928,7 @@ class TestProactiveAutoCompact:
         monkeypatch.setattr(loop.bus, "consume_inbound", idle_once)
 
         await loop.run()
+        await _drain_background_tasks(loop)
 
         assert [row["key"] for row in loop.sessions.list_sessions()] == ["cli:healthy"]
 
@@ -945,7 +1003,7 @@ class TestProactiveAutoCompact:
         started = asyncio.Event()
         block_forever = asyncio.Event()
 
-        async def _slow_compact(key, *, runtime, max_suffix=8, **_kwargs):
+        async def _slow_compact(key, *, runtime, **_kwargs):
             nonlocal archive_count
             archive_count += 1
             started.set()
@@ -973,7 +1031,7 @@ class TestProactiveAutoCompact:
         session.updated_at = datetime.now() - timedelta(minutes=20)
         loop.sessions.save(session)
 
-        async def _failing_compact(key, *, runtime, max_suffix=8, **_kwargs):
+        async def _failing_compact(key, *, runtime, **_kwargs):
             raise RuntimeError("LLM down")
 
         loop.consolidator.compact_idle_session = _failing_compact

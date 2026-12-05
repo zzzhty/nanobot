@@ -3,14 +3,16 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from pathlib import Path
+from sys import getsizeof
 
 import pytest
 
 from nanobot.agent.tools.apply_patch import ApplyPatchTool
-from nanobot.agent.tools.filesystem import EditFileTool, WriteFileTool
+from nanobot.agent.tools.filesystem import WriteFileTool
 from nanobot.utils.file_edit_events import (
     FileDiff,
     FileEditResult,
+    TurnFileEditBaselines,
     build_file_edit_end_event,
     build_file_edit_start_event,
     build_unified_diff_payload,
@@ -22,12 +24,47 @@ def _write_tool(workspace: Path) -> WriteFileTool:
     return WriteFileTool(workspace=workspace)
 
 
-def _edit_tool(workspace: Path) -> EditFileTool:
-    return EditFileTool(workspace=workspace)
-
-
 def _patch_tool(workspace: Path) -> ApplyPatchTool:
     return ApplyPatchTool(workspace=workspace)
+
+
+def _finish_write(tmp_path: Path, turn: TurnFileEditBaselines, name: str, content: str) -> dict:
+    [tracker] = prepare_file_edit_trackers(
+        call_id="write", tool_name="write_file", tool=_write_tool(tmp_path), workspace=tmp_path,
+        params={"path": name, "content": content},
+    )
+    tracker.target.write(content)
+    return build_file_edit_end_event(tracker, baselines=turn)
+
+
+def test_turn_diff_recovers_after_unavailable_preview_and_reports_complete_revert(tmp_path: Path) -> None:
+    turn = TurnFileEditBaselines()
+    path = "file.txt"
+    initial = "original\n"
+    (tmp_path / path).write_text(initial, encoding="utf-8")
+    binary = _finish_write(tmp_path, turn, path, "\0")
+    assert binary["binary"] and binary["turn_diff"] is None
+    restored = _finish_write(tmp_path, turn, path, initial)
+    assert restored["binary"]  # No per-call text diff across the binary snapshot.
+    assert restored["turn_diff"] == {"added": 0, "deleted": 0}
+    changed = _finish_write(tmp_path, turn, path, "final\n")
+    assert changed["turn_diff"] == {"added": 1, "deleted": 1, "diff": changed["diff"]}
+
+
+@pytest.mark.parametrize("limit", ["_MAX_TURN_BASELINE_BYTES", "_MAX_TURN_BASELINE_FILES"])
+def test_exhausted_turn_budget_does_not_rebaseline_or_lose_per_call_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str,
+) -> None:
+    monkeypatch.setattr(f"nanobot.utils.file_edit_events.{limit}", getsizeof("") if limit.endswith("BYTES") else 1)
+    turn = TurnFileEditBaselines()
+    assert "turn_diff" not in _finish_write(tmp_path, turn, "tracked.txt", "one\n")
+    _finish_write(tmp_path, turn, "overflow.txt", "other\n")
+    repeated = _finish_write(tmp_path, turn, "overflow.txt", "new\n")
+    assert repeated["turn_diff"] is None
+    assert repeated["added"] == repeated["deleted"] == 1
+    assert "-other" in repeated["diff"]["text"]
+    kept = _finish_write(tmp_path, turn, "tracked.txt", "one\ntwo\n")
+    assert (kept["turn_diff"]["added"], kept["turn_diff"]["deleted"]) == (2, 0)
 
 
 def test_file_diff_counts_replacements_insertions_and_deletions() -> None:
@@ -106,10 +143,10 @@ def test_file_edit_result_copies_and_serializes_only_observation(tmp_path: Path)
 async def test_activity_recomputes_diff_when_snapshots_changed(tmp_path: Path, changed_state: str) -> None:
     target = tmp_path / "notes.txt"
     target.write_text("old\n", encoding="utf-8")
-    tool = _edit_tool(tmp_path)
-    params = {"path": "notes.txt", "old_text": "old", "new_text": "new"}
+    tool = _patch_tool(tmp_path)
+    params = {"edits": [{"path": "notes.txt", "action": "replace", "old_text": "old", "new_text": "new"}]}
     [tracker] = prepare_file_edit_trackers(
-        call_id="call-edit", tool_name="edit_file", tool=tool, workspace=tmp_path, params=params,
+        call_id="call-edit", tool_name="apply_patch", tool=tool, workspace=tmp_path, params=params,
     )
     if changed_state == "before":
         target.write_text("old\nexternal\n", encoding="utf-8")
@@ -177,10 +214,10 @@ async def test_file_creation_is_distinct_from_editing_an_empty_file(
     target = tmp_path / "new.txt"
     if before is not None:
         target.write_text(before, encoding="utf-8")
-    tool = _edit_tool(tmp_path)
-    params = {"path": "new.txt", "old_text": "", "new_text": content}
+    tool = _patch_tool(tmp_path)
+    params = {"edits": [{"path": "new.txt", "action": "add", "new_text": content}]}
     [tracker] = prepare_file_edit_trackers(
-        call_id="call-create", tool_name="edit_file", tool=tool, workspace=tmp_path,
+        call_id="call-create", tool_name="apply_patch", tool=tool, workspace=tmp_path,
         params=params,
     )
     await tool.execute(**params)
@@ -250,10 +287,10 @@ def test_binary_file_is_reported_but_not_counted(tmp_path: Path) -> None:
     target.write_bytes(b"\x00\x01before")
     trackers = prepare_file_edit_trackers(
         call_id="call-bin",
-        tool_name="edit_file",
-        tool=_edit_tool(tmp_path),
+        tool_name="apply_patch",
+        tool=_patch_tool(tmp_path),
         workspace=tmp_path,
-        params={"path": "data.bin", "old_text": "before", "new_text": "after"},
+        params={"edits": [{"path": "data.bin", "action": "replace", "old_text": "before", "new_text": "after"}]},
     )
     [tracker] = trackers
     target.write_bytes(b"\x00\x01after")
@@ -281,10 +318,14 @@ def test_unavailable_before_is_reported_but_not_counted(
     )
     [tracker] = trackers
     target.write_text("after\n", encoding="utf-8")
-    event = build_file_edit_end_event(tracker)
+    turn = TurnFileEditBaselines()
+    event = build_file_edit_end_event(tracker, baselines=turn)
     assert event["binary"] is True
     assert (event["added"], event["deleted"]) == (0, 0)
-    assert "diff" not in event
+    assert "diff" not in event and event["turn_diff"] is None
+    repeated = _finish_write(tmp_path, turn, "data.bin", "new\n")
+    assert repeated["turn_diff"] is None
+    assert "+new" in repeated["diff"]["text"]
 
 
 def test_apply_patch_prepares_trackers_for_each_touched_file(tmp_path: Path) -> None:

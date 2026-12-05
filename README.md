@@ -7,7 +7,7 @@
 
 ### 上游基线
 
-本 fork 的 `main` 在接入这些改动之前，与上游提交 `78a3c38375477da9f192fa386322e1920a06cb35` 相同。该提交的包版本号是 `0.4.2`，提交说明为 `fix(session): preserve the timezone of newly admitted inputs (#6780)`，时间是 2026-11-24。改动是按这份源码接入的，没有把 `main` 回退到旧的 wheel 锚点。上游 `main` 会继续前进，本 fork 不会自动跟上。
+本 fork 当前同步到上游提交 `5ff8b02d7fc79400c042596a3bedac2a3fadfa9d`。该提交的包版本号仍是 `0.4.2`，提交说明为 `fix(webui): remove the line below the split-pane toolbar (#6987)`，时间是 2026-12-04。最初接入这些改动时的上游基线是 `78a3c38375477da9f192fa386322e1920a06cb35`，没有为了旧补丁锚点回退。上游 `main` 会继续前进，本 fork 不会自动跟上。
 
 ### 相对官方已经进源码的行为
 

@@ -1,14 +1,33 @@
 import { useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import type { TFunction } from "i18next";
-import { ChevronRight, type LucideIcon } from "lucide-react";
+import {
+  ActivityIcon,
+  ArchiveIcon,
+  ChevronRight,
+  CompactIcon,
+  DreamIcon,
+  DreamLogIcon,
+  EditIcon,
+  GoalIcon,
+  HelpIcon,
+  HistoryIcon,
+  MemoryIcon,
+  ModelsIcon,
+  NewChatIcon,
+  PairingIcon,
+  PromptTemplateIcon,
+  RestartIcon,
+  RestoreMemoryIcon,
+  RestrictedAccessIcon,
+  SkillsIcon,
+  StatusIcon,
+  StopIcon,
+  ToolRunIcon,
+  TriggerIcon,
+  type IconComponent,
+} from "@/icons";
 import { useTranslation } from "react-i18next";
 
-import {
-  ActivityIcon, ArchiveIcon, CompactIcon, DreamIcon, DreamLogIcon, EditIcon,
-  GoalIcon, HelpIcon, HistoryIcon, MemoryIcon, ModelsIcon, NewChatIcon,
-  PairingIcon, PromptTemplateIcon, RestartIcon, RestoreMemoryIcon,
-  RestrictedAccessIcon, SkillsIcon, StatusIcon, StopIcon, ToolRunIcon, TriggerIcon,
-} from "@/components/icons/product-icons";
 import { INLINE_REFERENCE_HIGHLIGHT_COLOR, INLINE_TOKEN_HIGHLIGHT_COLOR } from "@/components/InlineTokenHighlight";
 import {
   floatingItemClassName,
@@ -25,7 +44,7 @@ import "./composer-palette.css";
 
 const PALETTE_CHROME_PX = 12;
 
-const COMMAND_ICONS: Record<string, LucideIcon> = {
+const COMMAND_ICONS: Record<string, IconComponent> = {
   activity: ActivityIcon, archive: ArchiveIcon, "book-open": SkillsIcon,
   brain: MemoryIcon, "circle-help": HelpIcon, history: HistoryIcon,
   "rotate-cw": RestartIcon, shield: RestrictedAccessIcon, sparkles: DreamIcon,
@@ -33,7 +52,7 @@ const COMMAND_ICONS: Record<string, LucideIcon> = {
   zap: TriggerIcon, "file-text": PromptTemplateIcon, wrench: ToolRunIcon,
 };
 
-const BUILTIN_COMMAND_ICONS: Record<string, LucideIcon> = {
+const BUILTIN_COMMAND_ICONS: Record<string, IconComponent> = {
   "/new": NewChatIcon, "/compact": CompactIcon, "/stop": StopIcon,
   "/restart": RestartIcon, "/status": StatusIcon, "/model": ModelsIcon,
   "/goal": GoalIcon, "/trigger": TriggerIcon,
@@ -263,8 +282,7 @@ function ComposerPaletteSurface({
       style={{ maxHeight: layout.maxHeight }}
       className={cn(
         floatingSurfaceElevationClassName,
-        "composer-palette-surface z-30 overflow-hidden rounded-floating ring-1 ring-border/75 dark:ring-white/[0.08]",
-        "shadow-[0_12px_36px_-8px_rgba(15,23,42,0.12),0_2px_10px_-2px_rgba(15,23,42,0.06)] dark:shadow-[0_16px_40px_-6px_rgba(0,0,0,0.44)]",
+        "composer-palette-surface z-30 overflow-hidden rounded-floating",
         showSplitPreview
           ? "grid grid-cols-1 p-0 sm:grid-cols-[minmax(0,16.5rem)_minmax(0,1fr)] md:grid-cols-[minmax(0,18.5rem)_minmax(0,1fr)]"
           : "p-1.5",
@@ -602,7 +620,7 @@ export function CliAppMentionPalette({
                     <HighlightedText text={candidate.displayName} query={query} />
                   </span>
                   {kind !== "session" ? (
-                    <span className={cn("ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold leading-none tracking-normal", kind === "cli" ? "bg-orange-500/10 text-orange-600 dark:text-orange-300" : "bg-sky-500/10 text-sky-600 dark:text-sky-300")}>
+                    <span className={cn("ml-auto shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold leading-none tracking-normal", kind === "cli" ? "bg-orange-500/10 text-orange-600 dark:text-orange-300" : "bg-[var(--mcp-badge-bg)] text-[color:var(--mcp-badge-fg)]")}>
                       {typeLabel}
                     </span>
                   ) : null}

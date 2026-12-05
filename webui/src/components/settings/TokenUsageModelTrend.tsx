@@ -8,7 +8,14 @@ import { cn } from "@/lib/utils";
 import { UsageAxis, UsageDateAxis, usageAxisTicks, usagePeakCenter } from "@/components/settings/usage-chart";
 
 type Usage = NonNullable<SettingsPayload["usage"]>;
-const COLORS = ["bg-orange-600 dark:bg-orange-500", "bg-amber-300 dark:bg-amber-300", "bg-stone-700 dark:bg-stone-300", "bg-orange-300 dark:bg-orange-200", "bg-zinc-500 dark:bg-neutral-500", "bg-neutral-400 dark:bg-neutral-600"];
+const COLORS = [
+  "bg-[var(--usage-series-first)]",
+  "bg-[var(--usage-series-second)]",
+  "bg-stone-700 dark:bg-stone-300",
+  "bg-orange-300 dark:bg-orange-200",
+  "bg-zinc-500 dark:bg-neutral-500",
+  "bg-neutral-400 dark:bg-neutral-600",
+];
 
 export function TokenUsageModelTrend({ days, modelDays, models }: {
   days: { date: string; usage?: Usage["days"][number] }[];
@@ -100,7 +107,7 @@ export function TokenUsageModelTrend({ days, modelDays, models }: {
                 </span>
               </span>
             </TooltipTrigger>
-            <TooltipContent className="w-[27rem] max-w-[90vw] p-3">
+            <TooltipContent className="w-[27rem] max-w-[90vw] select-none p-3">
               <dl className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto_auto_auto_auto] items-baseline gap-x-2 gap-y-2 text-xs">
                 <dt className="whitespace-nowrap text-xs font-medium">{column.date}</dt>
                 <dd />
@@ -144,7 +151,7 @@ export function TokenUsageModelTrend({ days, modelDays, models }: {
                 <span aria-hidden className={cn("size-2 shrink-0 rounded-sm", color(index))} /><span className="truncate">{label}</span>
               </span>
             </TooltipTrigger>
-            <TooltipContent className="max-w-[85vw] p-3">
+            <TooltipContent className="max-w-[85vw] select-none p-3">
               <p className="mb-2 break-all text-xs font-medium">{label}</p>
               <dl className="space-y-2">{parts.map(([name, value]) => <div key={name} className="flex justify-between gap-6 text-xs"><dt className="text-muted-foreground">{name}</dt><dd className="tabular-nums">{value}</dd></div>)}</dl>
             </TooltipContent>
