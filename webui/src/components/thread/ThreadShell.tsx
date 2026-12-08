@@ -1,5 +1,6 @@
+import { useToastAttempt } from "@/hooks/useToastAttempt";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { useTranslation } from "react-i18next";
@@ -25,7 +26,10 @@ import { latestSubagentInputKey } from "@/lib/subagent-tasks";
 import { SessionInfoPopover } from "@/components/thread/SessionInfoPopover";
 import type { ComposerDraft, ComposerDraftStore } from "@/lib/composer-draft";
 import { ThreadComposer } from "@/components/thread/ThreadComposer";
+import { Button } from "@/components/ui/button";
 import { LoadingRing } from "@/components/ui/loading-ring";
+import { useGatewayOfflineState } from "@/hooks/useGatewayOfflineState";
+import { ChatCreationCancelledError } from "@/lib/nanobot-client";
 import { ThreadWelcomeMark } from "@/components/thread/ThreadWelcomeMark";
 import {
   ComposerUsagePopover,
@@ -42,6 +46,7 @@ import { GoalIsland, useNarrowGoalViewport } from "@/components/thread/GoalIslan
 import { ThreadLoadingSkeleton } from "@/components/thread/ThreadLoadingSkeleton";
 import { StreamErrorNotice } from "@/components/thread/StreamErrorNotice";
 import { LocalToastViewport, PersistentToast, ThreadToastViewport, ToastProvider, useToast } from "@/components/ui/toast";
+import { createLocalTrigger } from "./trigger-created-toast";
 import { emptyFinalMessageKey, isImageRequestFailure, resolveModelRequestFailureCopy } from "@/lib/model-request-failure";
 import { ThreadViewport, type ThreadViewportHandle } from "@/components/thread/ThreadViewport";
 import { ExecSessionCommandsContext } from "@/components/thread/activity/exec-session-context";
@@ -208,6 +213,7 @@ interface ThreadShellProps {
   titleOverrides?: Record<string, string>;
   title: string;
   temporary?: boolean;
+  temporaryReadOnly?: boolean;
   temporaryChatIds?: readonly string[];
   messageCache?: ThreadMessageCache;
   filePreviewStore?: FilePreviewStore;
@@ -237,6 +243,7 @@ interface ThreadShellProps {
   goalPortalTarget?: HTMLElement | null;
   headerActive?: boolean;
   composerPortalTarget?: HTMLElement | null;
+  composerTargetControl?: ReactNode;
   navigationFrame?: HTMLElement | null;
   composerActive?: boolean;
   onNavigationFocus?: () => void;
@@ -351,7 +358,8 @@ function useInstalledSettingItems<Payload, Item>({
 }
 
 export function ThreadShell(props: ThreadShellProps) {
-  return <ToastProvider scopeKey={props.session?.key ?? props.openingHistoryKey ?? null}><ThreadShellContent {...props} /></ToastProvider>;
+  const notify = useToast();
+  return <ToastProvider scopeKey={props.session?.key ?? props.openingHistoryKey ?? null}><ThreadShellContent {...props} notify={notify} /></ToastProvider>;
 }
 
 function ThreadShellContent({
@@ -361,6 +369,7 @@ function ThreadShellContent({
   titleOverrides = EMPTY_TITLE_OVERRIDES,
   title,
   temporary = false,
+  temporaryReadOnly = false,
   temporaryChatIds = [],
   messageCache,
   filePreviewStore,
@@ -386,6 +395,7 @@ function ThreadShellContent({
   goalPortalTarget,
   headerActive = true,
   composerPortalTarget,
+  composerTargetControl,
   navigationFrame,
   composerActive = true,
   onNavigationFocus,
@@ -405,9 +415,9 @@ function ThreadShellContent({
   onInspectImagePreset,
   onOpenSandboxSettings,
   skills = [],
-}: ThreadShellProps) {
+  notify,
+}: ThreadShellProps & { notify: ReturnType<typeof useToast> }) {
   const { t } = useTranslation();
-  const showToast = useToast();
   const chatId = session?.chatId ?? null;
   const historyKey = temporary ? null : session?.key ?? openingHistoryKey;
   // Keep the transcript owner across catalog hydration. Actions still require the session's chatId.
@@ -432,8 +442,8 @@ function ThreadShellContent({
     [historyKey, sessions, titleOverrides],
   );
   const { client, getToken, ingressLimits, modelName, token, webuiCapabilities } = useClient();
-  const [online, setOnline] = useState(client.status === "open");
-  useEffect(() => client.onStatus((status) => setOnline(status === "open")), [client]);
+  const { status: connectionStatus, disconnected: connectionOffline } = useGatewayOfflineState(client);
+  const online = connectionStatus === "open";
   const cancelGoal = useCallback(async () => {
     if (!chatId || client.status !== "open") throw new Error(t("thread.composer.cancelGoalOffline"));
     await client.sendSystemCommand(chatId, "/cancel_goal").catch(() => {
@@ -462,6 +472,7 @@ function ThreadShellContent({
     [getToken],
   );
   const [openingMessage, setOpeningMessage] = useState<(PendingFirstMessage & { draftKey: string }) | null>(null);
+  const openingAttemptRef = useRef(0);
   const booting = openingMessage !== null;
   const [slashCommands, setSlashCommands] = useState<SlashCommand[]>([]);
   const [mentionCatalogRequestCount, setMentionCatalogRequestCount] = useState(0);
@@ -492,9 +503,7 @@ function ThreadShellContent({
   useLayoutEffect(() => {
     if (multiplePanes || !previewSessionKey) setContextSidebarOpen(false);
   }, [multiplePanes, previewSessionKey]);
-  const [sidebarEnterWidth, setSidebarEnterWidth] = useState(0);
   const [contextSidebarHost, setContextSidebarHost] = useState<HTMLElement | null>(null);
-  const contextSidebarRef = useRef<HTMLElement>(null);
   const setSidebarHost = useCallback((node: HTMLElement | null) => { shellRef.current = node; setContextSidebarHost(node); }, []);
   const [closingPreview, setClosingPreview] = useState<{ key: string; state: FilePreviewState } | null>(null);
   const filePreviewClosing = closingPreview?.key === previewSessionKey;
@@ -504,7 +513,7 @@ function ThreadShellContent({
   const sidebarOpen = previewOpen || contextSidebarOpen;
   const [localComposerHost, setLocalComposerHost] = useState<HTMLDivElement | null>(null);
   const [composerMount] = useState(() => document.createElement("div"));
-  const inlineComposer = composerPortalTarget === undefined || (sidebarOpen && composerActive);
+  const inlineComposer = composerPortalTarget === undefined || (!multiplePanes && sidebarOpen && composerActive);
   const composerDestination = inlineComposer ? localComposerHost : composerPortalTarget;
   useLayoutEffect(() => {
     // The inline host ref arrives on the next render. Keep the focused input
@@ -590,7 +599,7 @@ function ThreadShellContent({
     recoveryState,
     continueRecovery,
     dismissRecovery,
-    send,
+    send: sendToThread,
     transcribeAudio,
     stop,
     history: {
@@ -616,6 +625,11 @@ function ThreadShellContent({
     streamChatId, undefined, false, handleTurnEnd, undefined, undefined,
     { key: historyKey, cache: messageCacheRef.current, temporary },
   );
+  const send = useCallback((content: string, images?: SendAttachment[], options?: SendOptions) => {
+    if (!options?.createLocalTrigger || !chatId) return sendToThread(content, images, options);
+    const { workspaceScope, intent } = options;
+    return { sideChannel: true as const, delivery: createLocalTrigger(client, chatId, content, { workspaceScope, intent }, notify) };
+  }, [chatId, client, notify, sendToThread]);
   const displayMessages = useMemo(() => projectWebuiThreadMessages(messages), [messages]);
   const waitingForSession = !!openingHistoryKey && !session;
   const initialHistoryLoading = loading || (waitingForSession && !historyError && !displayMessages.length);
@@ -689,9 +703,51 @@ function ThreadShellContent({
   useEffect(() => {
     if (hasAppMentions) requestMentionCatalogs();
   }, [hasAppMentions, requestMentionCatalogs]);
-  const usageSnapshots = useMemo(
-    () => messagesReady ? composerUsageSnapshots(messages, modelRequests) : [], [messages, modelRequests, messagesReady],
-  );
+  const usageSourceRef = useRef<{
+    messagesReady: boolean;
+    modelRequests: typeof modelRequests;
+    signature: string;
+    usageSnapshots: ReturnType<typeof composerUsageSnapshots>;
+    contextGraphSnapshots: ReturnType<typeof composerContextSnapshots>;
+  } | null>(null);
+  const { usageSnapshots, contextGraphSnapshots } = useMemo(() => {
+    if (!messagesReady) {
+      const empty = { usageSnapshots: [] as ReturnType<typeof composerUsageSnapshots>, contextGraphSnapshots: [] as ReturnType<typeof composerContextSnapshots> };
+      usageSourceRef.current = {
+        messagesReady: false,
+        modelRequests,
+        signature: "",
+        ...empty,
+      };
+      return empty;
+    }
+    // Streaming text deltas never change usage or context-graph snapshots.
+    let signature = "";
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i];
+      if (m.kind === "compaction" && m.compaction?.phase === "succeeded") {
+        signature += `c:${m.id}:${m.turnId ?? ""}:${m.compaction.turnSeq ?? ""}|`;
+      } else if (m.role === "assistant" && m.kind !== "trace" && !m.isStreaming) {
+        signature += `a:${m.id}:${m.turnId ?? ""}:${m.completedAt ?? ""}:${m.usage ? 1 : 0}:${m.roundUsages?.length ?? 0}|`;
+      } else if (m.turnId && modelRequests.has(m.turnId)) {
+        signature += `t:${m.turnId}:${m.id}|`;
+      }
+    }
+    const prev = usageSourceRef.current;
+    if (prev && prev.messagesReady && prev.modelRequests === modelRequests && prev.signature === signature) {
+      return { usageSnapshots: prev.usageSnapshots, contextGraphSnapshots: prev.contextGraphSnapshots };
+    }
+    const nextUsage = composerUsageSnapshots(messages, modelRequests);
+    const nextContext = composerContextSnapshots(messages, modelRequests);
+    usageSourceRef.current = {
+      messagesReady: true,
+      modelRequests,
+      signature,
+      usageSnapshots: nextUsage,
+      contextGraphSnapshots: nextContext,
+    };
+    return { usageSnapshots: nextUsage, contextGraphSnapshots: nextContext };
+  }, [messages, modelRequests, messagesReady]);
   const composerContextUsage = useMemo(
     () => latestComposerContextUsage(usageSnapshots),
     [usageSnapshots],
@@ -699,9 +755,6 @@ function ThreadShellContent({
   const composerRoundUsage = useMemo(
     () => recentComposerRoundUsage(usageSnapshots),
     [usageSnapshots],
-  );
-  const contextGraphSnapshots = useMemo(
-    () => messagesReady ? composerContextSnapshots(messages, modelRequests) : [], [messages, modelRequests, messagesReady],
   );
   const currentGoalState = session && messagesReady ? goalState : undefined;
   // Recovery decisions gate queued input, not the ledger-owned run state.
@@ -735,13 +788,15 @@ function ThreadShellContent({
     () => new Map<string, FilePreviewAvailabilityCacheEntry>(),
     [previewSessionKey],
   );
-  const filePreviewAvailabilityRevision = displayMessages.length;
+  const filePreviewAvailabilityRevisionRef = useRef(displayMessages.length);
+  filePreviewAvailabilityRevisionRef.current = displayMessages.length;
   const resolveFilePreviewAvailability = useCallback((path: string) => {
     if (!previewSessionKey) return Promise.resolve(false);
+    const currentRevision = filePreviewAvailabilityRevisionRef.current;
     const cached = filePreviewAvailabilityCache.get(path);
     if (
       cached
-      && (cached.available !== false || cached.revision === filePreviewAvailabilityRevision)
+      && (cached.available !== false || cached.revision === currentRevision)
     ) {
       return cached.promise;
     }
@@ -763,7 +818,7 @@ function ThreadShellContent({
     );
     const entry: FilePreviewAvailabilityCacheEntry = {
       promise: pending,
-      revision: filePreviewAvailabilityRevision,
+      revision: currentRevision,
     };
     filePreviewAvailabilityCache.set(path, entry);
     void pending.then((available) => {
@@ -774,7 +829,6 @@ function ThreadShellContent({
     return pending;
   }, [
     filePreviewAvailabilityCache,
-    filePreviewAvailabilityRevision,
     getToken,
     previewSessionKey,
     temporary,
@@ -812,20 +866,21 @@ function ThreadShellContent({
   const inspectImagePreset = useMemo(() => onInspectImagePreset
     ? () => onInspectImagePreset(activeModelPreset)
     : onOpenModelSettings, [activeModelPreset, onInspectImagePreset, onOpenModelSettings]);
+  const beginPresetError = useToastAttempt(inspectImagePreset);
   const emptyFinalKey = streamError?.kind === "model_request_failed" && emptyFinalMessageKey(streamError.errorKind);
   const imageRequestError = streamError?.kind === "model_request_failed" && isImageRequestFailure(streamError.errorKind)
     ? streamError
     : null;
   useEffect(() => {
     if (!messagesReady || !imageRequestError) return;
-    showToast?.({
+    beginPresetError().show?.({
       message: resolveModelRequestFailureCopy(imageRequestError, t).title,
       tone: "error",
       dedupeKey: `image-request-failed:${imageRequestError.chatId}`,
       action: inspectImagePreset ? { label: t("settings.models.viewPreset"), run: inspectImagePreset } : undefined,
     });
     dismissStreamError();
-  }, [dismissStreamError, imageRequestError, inspectImagePreset, messagesReady, showToast, t]);
+  }, [dismissStreamError, imageRequestError, inspectImagePreset, messagesReady, beginPresetError, t]);
   useEffect(() => {
     setModelFallback(null);
     if (!chatId) return;
@@ -1013,22 +1068,31 @@ function ThreadShellContent({
       activeViewportTurnByChatIdRef.current.set(chatId, submitted.turnId);
       setSubmittedViewportTurn({ chatId, turnId: submitted.turnId });
     }
+    const handFirstDraftToTopic = (message: string) => {
+      // Topic creation already unmounted the landing composer. A failed first
+      // send must hand its draft to that topic, not strand it on /new.
+      if (!pending.draft) return;
+      const targetKey = `websocket:${chatId}`;
+      const current = draftStore?.get(targetKey, !temporary);
+      if (current?.text || current?.attachments.length
+        || current?.sessionMentions.length || current?.quotedContext) return;
+      draftStore?.set(targetKey, pending.draft, !temporary);
+      if (draftStore?.get(pending.draftKey) === pending.draft) draftStore.delete(pending.draftKey);
+      setRestoredFirstDraft((previous) => ({
+        chatId, revision: (previous?.revision ?? 0) + 1, error: message,
+      }));
+    };
     if (submitted?.delivery) {
-      void submitted.delivery.then(() => pending.finish?.(true), (error: unknown) => {
-        // Topic creation already unmounted the landing composer. A rejected
-        // local reference must hand its draft to that topic, not strand it on /new.
+      void Promise.resolve(submitted.delivery).then((accepted) => {
+        if (accepted === false) {
+          handFirstDraftToTopic("");
+          pending.finish?.(false);
+          return;
+        }
+        pending.finish?.(true);
+      }, (error: unknown) => {
         if (pending.draft && pending.images?.some((image) => image.media.path !== undefined)) {
-          const targetKey = `websocket:${chatId}`;
-          const current = draftStore?.get(targetKey, !temporary);
-          if (!current?.text && !current?.attachments.length
-            && !current?.sessionMentions.length && !current?.quotedContext) {
-            draftStore?.set(targetKey, pending.draft, !temporary);
-            if (draftStore?.get(pending.draftKey) === pending.draft) draftStore.delete(pending.draftKey);
-            setRestoredFirstDraft((previous) => ({
-              chatId, revision: (previous?.revision ?? 0) + 1,
-              error: error instanceof Error ? error.message : String(error),
-            }));
-          }
+          handFirstDraftToTopic(error instanceof Error ? error.message : String(error));
         }
         pending.finish?.(false);
       });
@@ -1076,9 +1140,21 @@ function ThreadShellContent({
     };
   }, [getToken]);
 
+  const cancelOpeningMessage = useCallback(() => {
+    openingAttemptRef.current += 1;
+    client.cancelPendingChat?.();
+    pendingFirstRef.current = null;
+    setPendingFirstTargetChatId(null);
+    setOpeningMessage((current) => {
+      current?.finish?.(false);
+      return null;
+    });
+  }, [client]);
+
   const handleWelcomeSend = useCallback(
     async (content: string, images?: SendAttachment[], options?: SendOptions) => {
       if (booting) return false;
+      const attempt = ++openingAttemptRef.current;
       let finish!: (accepted: boolean) => void;
       const delivery = new Promise<boolean>((resolve) => { finish = resolve; });
       const pending = {
@@ -1088,11 +1164,16 @@ function ThreadShellContent({
       setOpeningMessage(pending);
       let newId;
       try {
-        newId = await onCreateChat?.(workspaceScope, content, localModelPreset);
+        newId = await onCreateChat?.(workspaceScope, options?.createLocalTrigger ? undefined : content, localModelPreset);
+      } catch (error: unknown) {
+        if (attempt !== openingAttemptRef.current || error instanceof ChatCreationCancelledError) {
+          return false;
+        }
+        throw error;
       } finally {
-        if (!newId) setOpeningMessage(null);
+        if (!newId && attempt === openingAttemptRef.current) setOpeningMessage(null);
       }
-      if (!newId) return false;
+      if (!newId || attempt !== openingAttemptRef.current) return false;
       pendingFirstRef.current = pending;
       moveModelOptionsToSession(`websocket:${newId}`, pending.options?.modelOptions);
       setPendingFirstTargetChatId(newId);
@@ -1125,7 +1206,9 @@ function ThreadShellContent({
         activeViewportTurnByChatIdRef.current.set(chatId, submitted.turnId);
         setSubmittedViewportTurn({ chatId, turnId: submitted.turnId });
       }
-      return submitted?.delivery ? submitted.delivery.then(() => true) : submitted !== null;
+      return submitted?.delivery
+        ? Promise.resolve(submitted.delivery).then((accepted) => accepted !== false)
+        : submitted !== null;
     },
     [chatId, client, send, t, withWorkspaceScope],
   );
@@ -1162,20 +1245,17 @@ function ThreadShellContent({
   }, [cancelPreviewResize]);
 
   const handleOpenFilePreview = useCallback((path: string) => {
-    const outgoingSidebar = previewPanelRef.current ?? contextSidebarRef.current;
-    setSidebarEnterWidth(outgoingSidebar?.getBoundingClientRect().width ?? 0);
     setContextSidebarOpen(false);
     cancelPreviewClose();
     openFile(path);
-  }, [cancelPreviewClose, openFile, previewPanelRef]);
+  }, [cancelPreviewClose, openFile]);
 
   const handleContextSidebarOpenChange = useCallback((open: boolean) => {
     if (open) {
-      setSidebarEnterWidth(previewOpen ? filePreviewWidth : 0);
       cancelPreviewClose(); closePreview();
     }
     setContextSidebarOpen(open);
-  }, [previewOpen, filePreviewWidth, cancelPreviewClose, closePreview]);
+  }, [cancelPreviewClose, closePreview]);
 
   const handleClosePreviewTab = useCallback((id: string) => {
     if (previewState.tabs.length === 1) handleCloseFilePreview();
@@ -1233,31 +1313,6 @@ function ThreadShellContent({
 
   const composer = (renderContextUsage: ComposerUsageControl | undefined) => (
     <div className={composerVariant === "hero" ? "thread-composer-stack is-hero" : "thread-composer-stack"}>
-      {modelFallback?.chatId === chatId && !modelFallback.dismissed ? (
-        <ModelFallbackNotice
-          model={modelFallback.model}
-          reauthProvider={modelFallback.reauthProvider}
-          reauthProviderLabel={modelFallback.reauthProvider
-            ? providerDisplayLabel(settings?.providers ?? [], modelFallback.reauthProvider)
-            : undefined}
-          onOpenSettings={onOpenModelSettings}
-          onDismiss={() => setModelFallback((current) => current && { ...current, dismissed: true })}
-        />
-      ) : null}
-      {streamError && !emptyFinalKey && !imageRequestError && !hasInlineDeliveryError(messages, streamError) ? (
-        <StreamErrorNotice
-          error={streamError}
-          onDismiss={dismissStreamError}
-          onOpenSettings={onOpenModelSettings}
-        />
-      ) : null}
-      {sandboxNotice.issue && onOpenSandboxSettings && !streamError && !recoveryState ? (
-        <SandboxNotice issue={sandboxNotice.issue} onDismiss={sandboxNotice.dismiss}
-          backend={settingsSnapshot?.advanced.exec_sandbox_status?.supported_backend}
-          onOpenSettings={() => onOpenSandboxSettings(
-            sandboxNotice.issue === "missing" || sandboxNotice.issue === "path" ? "sandbox-launcher" : "sandbox",
-          )} />
-      ) : null}
       {restoredFirstDraft?.chatId === chatId && restoredFirstDraft.error ? (
         <p role="alert" className="px-3 text-sm text-destructive">{restoredFirstDraft.error}</p>
       ) : null}
@@ -1272,9 +1327,14 @@ function ThreadShellContent({
         onNavigationFocus={onNavigationFocus}
         imageInputBlocked={imageInputBlocked}
         onInspectImagePreset={inspectImagePreset}
-        disabled={session ? !chatId || !!pendingWorkspaceScope : booting}
-        placeholder={!session && booting ? t("thread.composer.placeholderOpening") : undefined}
+        disabled={session ? !chatId || !!pendingWorkspaceScope || temporaryReadOnly : booting}
+        placeholder={temporaryReadOnly
+          ? t("temporaryChat.disconnectedPlaceholder")
+          : !session && booting
+            ? t(connectionOffline ? "thread.composer.waitingForConnection" : "thread.composer.placeholderOpening")
+            : undefined}
         inputAriaLabel={composerInputAriaLabel}
+        targetPaneControl={composerTargetControl}
         isStreaming={turnActive}
         modelLabel={modelBadgeLabel}
         modelDetail={modelBadge.model}
@@ -1306,6 +1366,8 @@ function ThreadShellContent({
         onLoadWorkspaceProjects={loadWorkspaceProjects}
         workspacePickerLayoutAnchor={conversationElement}
         hostOnline={online}
+        connectionOffline={connectionOffline}
+        blockSendWhileOffline={!session}
         onBrowseWorkspaceDirectories={browseWorkspaceDirectories}
         workspaceScope={session ? pendingWorkspaceScope ?? workspaceScope : workspaceScope}
         workspaceControlsHidden={temporary}
@@ -1334,15 +1396,33 @@ function ThreadShellContent({
   );
 
   const emptyState = !session && openingMessage?.draftKey === draftKey ? (
-    <div role="status" className="mx-4 flex max-h-full w-full max-w-2xl flex-col items-end gap-2 overflow-y-auto">
-      <div className="max-w-full rounded-xl bg-muted px-4 py-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
-        {openingMessage.content}
-        {openingMessage.images?.map(({ preview }, index) => (
-          <div key={index} className="text-sm">{preview.name || t("message.fileAttachment")}</div>
-        ))}
-      </div>
+    <div
+      role="status"
+      className={cn(
+        "mx-4 flex max-h-full w-full max-w-2xl flex-col gap-2 overflow-y-auto",
+        openingMessage.options?.createLocalTrigger ? "items-center" : "items-end",
+      )}
+    >
+      {!openingMessage.options?.createLocalTrigger ? (
+        <div className="max-w-full rounded-xl bg-muted px-4 py-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
+          {openingMessage.content}
+          {openingMessage.images?.map(({ preview }, index) => (
+            <div key={index} className="text-sm">{preview.name || t("message.fileAttachment")}</div>
+          ))}
+        </div>
+      ) : null}
       <span className="flex items-center gap-2 text-xs text-muted-foreground">
-        <LoadingRing className="size-3.5" />{t("thread.composer.placeholderOpening")}
+        <LoadingRing className="size-3.5" />
+        <span>{t(connectionOffline ? "thread.composer.waitingForConnection" : "thread.composer.placeholderOpening")}</span>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={cancelOpeningMessage}
+          className="h-6 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground"
+        >
+          {t("common.cancel")}
+        </Button>
       </span>
     </div>
   ) : initialHistoryLoading ? (
@@ -1421,16 +1501,25 @@ function ThreadShellContent({
     />
   ) : null;
 
+  const inlineComposerHost = useMemo(
+    () => (inlineComposer ? <div ref={setLocalComposerHost} /> : null),
+    [inlineComposer],
+  );
+  const subagentTurnIds = useMemo(
+    () => (visibleWindow?.key === historyKey ? visibleWindow.turnIds : []),
+    [historyKey, visibleWindow],
+  );
+
   return (
     <SubagentTasksProvider client={client} token={token}
       sessionKey={session?.key ?? null}
       liveEvents={webuiCapabilities.includes("webui.subagents.events.v1")}
       historyEnabled={webuiCapabilities.includes("webui.subagents.history.v1")}
-      turnIds={visibleWindow?.key === historyKey ? visibleWindow.turnIds : []}
+      turnIds={subagentTurnIds}
       windowReady={messagesReady && visibleWindow?.key === historyKey && (!initialHistoryLoading || visibleWindow.hasMessages)}
       active={composerActive}
       enabled={!temporary && !!session?.key.startsWith("websocket:") && webuiCapabilities.includes("webui.subagents.v1")}>
-    <section ref={setSidebarHost} style={{ "--sidebar-enter-width": `${sidebarEnterWidth}px`, "--sidebar-enter-mobile-width": sidebarEnterWidth ? "100%" : "0px" } as CSSProperties} data-preview-open={sidebarOpen || undefined} className="thread-preview-layout relative flex min-h-0 flex-1 overflow-hidden">
+    <section ref={setSidebarHost} data-preview-open={sidebarOpen || undefined} data-temporary-readonly={temporaryReadOnly || undefined} className="thread-preview-layout relative flex min-h-0 flex-1 overflow-hidden">
       <div ref={setConversationElement} className={cn(
         "thread-conversation relative flex min-w-0 flex-1 flex-col overflow-hidden",
         headerPortalTarget === undefined && !hideHeader && "thread-workspace",
@@ -1438,11 +1527,13 @@ function ThreadShellContent({
         {hideHeaderTitle && multiplePanes && !temporary && session?.handle ? (
           <div
             aria-label={`Session @${session.handle.name}`}
-            className="flex h-8 shrink-0 items-center justify-end px-3 text-[11px]"
+            className="flex shrink-0 items-center justify-end px-3 pt-[var(--pane-topbar-inset,0px)] text-[11px]"
           >
-            <SessionHandleLabel id={session.handle.id}>
-              @{session.handle.name}
-            </SessionHandleLabel>
+            <span className="flex h-8 items-center">
+              <SessionHandleLabel id={session.handle.id}>
+                @{session.handle.name}
+              </SessionHandleLabel>
+            </span>
           </div>
         ) : null}
         {headerPortalTarget === undefined ? threadHeader : null}
@@ -1461,10 +1552,38 @@ function ThreadShellContent({
             toastViewport={<ThreadToastViewport>
               {session && messagesReady && (recoveryNeedsDecision && recoveryState ? (
                 <RecoveryNotice key={chatId} state={recoveryState} onContinue={continueRecovery} onDismiss={dismissRecovery}
-                  onOpenSettings={onOpenModelSettings} onInspectImagePreset={inspectImagePreset} imageInputBlocked={imageInputBlocked} />
+                  onOpenSettings={onOpenModelSettings} onInspectImagePreset={inspectImagePreset} imageInputBlocked={imageInputBlocked}
+                  providerLabel={recoveryState.failure_provider
+                    ? providerDisplayLabel(settings?.providers ?? [], recoveryState.failure_provider)
+                    : undefined} />
               ) : emptyFinalKey ? (
                 <PersistentToast tone="error" message={t(emptyFinalKey)} secondaryAction={{ label: t("recovery.dismiss"), run: dismissStreamError }} />
               ) : null)}
+              {streamError && !emptyFinalKey && !imageRequestError && !hasInlineDeliveryError(messages, streamError) ? (
+                <StreamErrorNotice
+                  error={streamError}
+                  onDismiss={dismissStreamError}
+                  onOpenSettings={onOpenModelSettings}
+                />
+              ) : null}
+              {modelFallback?.chatId === chatId && !modelFallback.dismissed ? (
+                <ModelFallbackNotice
+                  model={modelFallback.model}
+                  reauthProvider={modelFallback.reauthProvider}
+                  reauthProviderLabel={modelFallback.reauthProvider
+                    ? providerDisplayLabel(settings?.providers ?? [], modelFallback.reauthProvider)
+                    : undefined}
+                  onOpenSettings={onOpenModelSettings}
+                  onDismiss={() => setModelFallback((current) => current && { ...current, dismissed: true })}
+                />
+              ) : null}
+              {sandboxNotice.issue && onOpenSandboxSettings && !streamError && !recoveryState ? (
+                <SandboxNotice issue={sandboxNotice.issue} onDismiss={sandboxNotice.dismiss}
+                  backend={settingsSnapshot?.advanced.exec_sandbox_status?.supported_backend}
+                  onOpenSettings={() => onOpenSandboxSettings(
+                    sandboxNotice.issue === "missing" || sandboxNotice.issue === "path" ? "sandbox-launcher" : "sandbox",
+                  )} />
+              ) : null}
             </ThreadToastViewport>}
             messages={displayMessages}
             messagesKey={messagesKey}
@@ -1478,7 +1597,7 @@ function ThreadShellContent({
             initialLoading={initialHistoryLoading}
             initialError={historyError}
             onRetryInitial={refreshHistory}
-            composer={inlineComposer ? <div ref={setLocalComposerHost} /> : null}
+            composer={inlineComposerHost}
             onComposerLayoutChange={alignSidebar}
             activeTurnId={viewportTurnId}
             submittedPromptTurnId={submittedViewportTurnId}
@@ -1522,8 +1641,9 @@ function ThreadShellContent({
         context={composerContextUsage}
         rounds={composerRoundUsage}
         snapshots={contextGraphSnapshots}
+        hasHistory={usageSnapshots.length > 0}
+        forceDrawer={multiplePanes}
         sidebarHost={contextSidebarHost}
-        sidebarRef={contextSidebarRef}
         open={contextSidebarOpen}
         onOpenChange={handleContextSidebarOpenChange}
         onOpenFile={handleOpenFilePreview}

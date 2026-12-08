@@ -1,3 +1,4 @@
+import { SettingsSaveButton } from "@/components/settings/shared/SettingsSaveButton";
 import "./preset-name.css";
 import { LoadingRing } from "@/components/ui/loading-ring";
 
@@ -12,7 +13,7 @@ import { CodexSpeedControl } from "@/components/ui/codex-speed-control";
 import { ToggleButton } from "@/components/ui/toggle-button";
 import type { EditCompletion } from "@/components/settings/shared/useEditCompletion";
 import { useEffect, useId, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { GripVertical, ListOrdered, Pencil } from "@/icons";
+import { ChevronRight, GripVertical, ListOrdered, Pencil, Plus } from "@/icons";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -263,7 +264,7 @@ export function ModelsSettings({
   onAddProvider: (trigger: HTMLButtonElement | null, onAdded: (provider: string) => void) => void;
   onConfigureProvider: (provider: string, trigger: HTMLButtonElement | null) => void;
   onManageProviders: (trigger: HTMLButtonElement) => void;
-  onSave: () => void;
+  onSave: () => boolean | void | Promise<boolean | void>;
   onSaveRequestSettings: (values: Partial<RequestParameterDraft>) => Promise<void>;
   onMigrate: () => void;
   onBeginCreate: () => void;
@@ -661,10 +662,10 @@ export function ModelsSettings({
               </span>
               <span className="mt-0.5 flex flex-wrap gap-x-3 text-[12px] tabular-nums text-muted-foreground">
                 <span>{tx("settings.models.contextSummary", "Context {{context}}", {
-                  context: Number.isFinite(form.contextWindowTokens) ? formatModelContextWindow(form.contextWindowTokens) : "—",
+                  context: Number.isFinite(form.contextWindowTokens) ? formatModelContextWindow(form.contextWindowTokens) : "-",
                 })}</span>{" "}
                 <span>{tx("settings.models.outputSummary", "Max {{max}} tokens", {
-                  max: Number.isFinite(form.maxTokens) ? formatContextWindow(form.maxTokens) : "—",
+                  max: Number.isFinite(form.maxTokens) ? formatContextWindow(form.maxTokens) : "-",
                 })}</span>
               </span>
             </span>
@@ -767,24 +768,27 @@ export function ModelsSettings({
             ) : null}
           </div>
         ) : null}
-        <div className="flex items-center justify-end gap-3">
-          <Button
+        <div className="flex flex-wrap items-center justify-end gap-3">
+          <SettingsSaveButton
             size="sm"
             variant="outline"
             className="rounded-full"
-            disabled={
-              (!creating && !dirty) ||
-              !selectedProviderConfigured ||
-              modelFieldsMissing ||
-              saving ||
-              orderSaving
-            }
-            onClick={onSave}
+            disabled={saving || orderSaving || creatingSaving}
+            reason={presetNameError || (!creating && !dirty ? t("common.noChanges", "No changes to save.")
+              : !selectedProviderConfigured ? t("settings.models.providerSetupRequired")
+              : modelFieldsMissing && t("settings.models.checkPresetFields", "Check the preset name, provider, model, token limits, and temperature."))}
+            onSave={async () => {
+              const saved = await onSave();
+              if (creating && saved) {
+                setEditorOpen(false);
+                setEditorRowKey(null);
+              }
+            }}
           >
             {saving || creatingSaving
               ? tx("settings.actions.saving", "Saving...")
               : tx("settings.actions.savePreset", "Save")}
-          </Button>
+          </SettingsSaveButton>
         </div>
       </div>
     </div>
@@ -792,6 +796,12 @@ export function ModelsSettings({
 
   const showMigration = !settings.model_call_order_editable
     && settings.model_configuration_migratable !== false;
+  const openNewPreset = (trigger: HTMLElement) => {
+    editorTriggerRef.current = trigger;
+    setEditorRowKey(null);
+    setEditorOpen(true);
+    onBeginCreate();
+  };
 
   return (
     <div className="settings-stack">
@@ -931,7 +941,7 @@ export function ModelsSettings({
                           </button>
                           </TruncatedLabelsHint>
                           <Button type="button" variant="link" size="sm"
-                            className="h-auto px-0 text-[13px] font-normal text-muted-foreground hover:text-foreground hover:no-underline"
+                            className="[@media(pointer:coarse)]:min-h-12 [@media(pointer:coarse)]:min-w-12 h-auto px-0 text-[13px] font-normal text-muted-foreground hover:text-foreground hover:no-underline"
                             disabled={!preset}
                             onClick={() => preset && selectPreset(preset, key)}>
                             <span className="sr-only sm:not-sr-only">{t("settings.configure")}</span>
@@ -969,10 +979,29 @@ export function ModelsSettings({
           </div>
         ) : (
           <SettingsGroup>
-            <div className="settings-list-inset py-8">
-              <p className="text-[14px] font-medium text-foreground">{t("settings.models.noPresets")}</p>
-              <p className="mt-2 text-[13px] leading-5 text-muted-foreground">{t("settings.models.newPresetHelp")}</p>
-            </div>
+            <button
+              type="button"
+              disabled={callOrderBusy}
+              aria-label={tx("settings.models.newPreset", "New preset")}
+              onClick={(event) => openNewPreset(event.currentTarget)}
+              className="settings-list-inset group flex w-full items-center gap-4 py-7 text-left transition-colors settings-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+            >
+              <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl border border-dashed border-border/80 bg-muted/40 text-muted-foreground transition-colors group-hover:border-foreground/30 group-hover:bg-muted/70 group-hover:text-foreground">
+                <Plus className="h-5 w-5" aria-hidden />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-[15px] font-medium text-foreground">
+                  {tx("settings.models.newPreset", "New preset")}
+                </span>
+                <span className="mt-1 block text-[13px] leading-5 text-muted-foreground">
+                  {t("settings.models.newPresetHelp")}
+                </span>
+              </span>
+              <ChevronRight
+                className="h-4 w-4 shrink-0 text-muted-foreground/60 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-foreground motion-reduce:transition-none"
+                aria-hidden
+              />
+            </button>
           </SettingsGroup>
         )}
         <div className="settings-footer flex flex-wrap justify-end gap-2">
@@ -986,19 +1015,14 @@ export function ModelsSettings({
               </SettingsStatusMessage>
             </span>
           ) : null}
-          {!showMigration ? (
+          {!showMigration && presetRows.length > 0 ? (
             <Button
               type="button"
               variant="link"
               size="sm"
               className="mr-auto h-11 gap-2 text-[13px] font-normal text-muted-foreground hover:font-semibold hover:text-orange-700 hover:no-underline dark:hover:text-orange-400 sm:h-9"
               disabled={callOrderBusy}
-              onClick={(event) => {
-                editorTriggerRef.current = event.currentTarget;
-                setEditorRowKey(null);
-                setEditorOpen(true);
-                onBeginCreate();
-              }}
+              onClick={(event) => openNewPreset(event.currentTarget)}
             >
               {tx("settings.models.newPreset", "New preset")}
             </Button>
@@ -1152,10 +1176,8 @@ function uniqueProviders(
 function modelPresetProviderKey(
   preset: SettingsPayload["model_presets"][number],
   settings: SettingsPayload,
-  options: { draftProvider?: string } = {},
 ): string {
-  const provider = options.draftProvider ?? preset.provider;
-  if (provider === "auto") {
+  if (preset.provider === "auto") {
     return (
       preset.resolved_provider ||
       settings.agent.resolved_provider ||
@@ -1163,5 +1185,5 @@ function modelPresetProviderKey(
       preset.provider
     );
   }
-  return provider;
+  return preset.provider;
 }

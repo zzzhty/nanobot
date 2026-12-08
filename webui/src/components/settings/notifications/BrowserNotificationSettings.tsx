@@ -60,8 +60,8 @@ export function BrowserNotificationSettings({ localPrefs, onChangeLocalPrefs }: 
   const enabled = localPrefs.browserNotifications && granted;
   const revoked = feedback === "revoked" && typeof Notification !== "undefined" && !granted;
   const detail = revoked ? "revoked" : problem || (feedback === "revoked" ? null : feedback) || workerProblem;
-  const message = busy || checking ? t("settings.notifications.waiting")
-    : detail && detail !== "skipped" ? t(`settings.notifications.${detail}`) : null;
+  const message = !busy && !checking && detail && detail !== "skipped"
+    ? t(`settings.notifications.${detail}`) : null;
   const canRetry = !!(problem || workerProblem || revoked || feedback === "workerUnavailable");
 
   async function toggle(value: boolean) {
@@ -113,8 +113,19 @@ export function BrowserNotificationSettings({ localPrefs, onChangeLocalPrefs }: 
     <div className={message || canRetry ? "settings-list-inset pb-3 text-[12px] leading-5 text-muted-foreground" : undefined}>
       <p id={hintId} role="status" aria-live="polite" aria-atomic="true">{message}</p>
       {canRetry && <Button type="button" variant="ghost" size="sm" disabled={busy || checking}
-        className="-ms-2 mt-1 h-8 rounded-full px-2 text-[12px] text-muted-foreground"
+        className="-ms-3 mt-1 h-8 rounded-full px-3 text-[12px] text-muted-foreground"
         onClick={() => { setFeedback(null); refreshRef.current(); }}>{t("settings.notifications.retry")}</Button>}
     </div>
+    {enabled && <>
+      <div className="settings-list-inset" aria-hidden="true">
+        <div className="border-t border-border/40" />
+      </div>
+      <SettingsRow title={t("settings.rows.notificationReplyPreview")} description={t("settings.help.notificationReplyPreview")}>
+        <ToggleButton checked={localPrefs.notificationReplyPreview}
+          onChange={(notificationReplyPreview) => onChangeLocalPrefs((previous) => ({ ...previous, notificationReplyPreview }))}
+          ariaLabel={t("settings.rows.notificationReplyPreview")}
+          label={t(localPrefs.notificationReplyPreview ? "settings.values.on" : "settings.values.off")} />
+      </SettingsRow>
+    </>}
   </div>;
 }

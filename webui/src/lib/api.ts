@@ -26,6 +26,8 @@ import type {
   NetworkSafetySettingsUpdate,
   PairingPayload,
   PromptIndex,
+  ProviderConnectionTestPayload,
+  ProviderConnectionTestRequest,
   ProviderCreationUpdate,
   ProviderModelsPayload,
   ProviderOAuthCompletionResult,
@@ -908,6 +910,10 @@ export function fetchSettings(
   return read;
 }
 
+export function stopGatewayInstance(transport: WebUIMutationTransport): Promise<{ status: "stopping" }> {
+  return mutation(transport, "gateway.stop", {});
+}
+
 export async function fetchSettingsUsage(
   token: string,
   options: { details?: boolean; cached?: NonNullable<SettingsPayload["usage"]>; signal?: AbortSignal } = {},
@@ -1421,6 +1427,13 @@ export async function createProviderSettings(
   update: ProviderCreationUpdate,
 ): Promise<SettingsPayload> {
   return mutation<SettingsPayload>(transport, "settings.provider.create", { ...update });
+}
+
+export async function testProviderConnection(
+  transport: WebUIMutationTransport,
+  update: ProviderConnectionTestRequest,
+): Promise<ProviderConnectionTestPayload> {
+  return mutation<ProviderConnectionTestPayload>(transport, "settings.provider.test", { ...update });
 }
 
 export async function loginProviderOAuth(

@@ -958,7 +958,7 @@ class SessionState:
 
     async def query_metadata(
         self, project: Callable[[list[dict[str, Any]]], _T], *, archived: bool | None = None,
-        keys: Sequence[str] | None = None,
+        keys: Sequence[str] | None = None, webui_only: bool = False,
     ) -> _T:
         """Read one committed display snapshot without waiting for active turns.
 
@@ -969,14 +969,31 @@ class SessionState:
         context = copy_context()
 
         def read() -> _T:
-            return context.run(project, self._store.list_metadata(archived=archived, keys=keys))
+            listing = self._store.list_webui_metadata if webui_only else self._store.list_metadata
+            return context.run(project, listing(archived=archived, keys=keys))
 
-        async def query() -> _T:
-            return await self._run_operation(read, write=False)
+        return await self._execute(None, read, operation_name="query_metadata", write=False, barrier=False)
 
-        return await self._submit(
-            None, query, operation_name="query_metadata", barrier=False,
+    async def webui_history_keys(self) -> list[str]:
+        return await self._execute(
+            None, lambda: [key for key, metadata in self._store.list_webui_key_types()
+                           if self._types.public_history(metadata)],
+            operation_name="webui_history_keys", write=False, barrier=False,
         )
+
+    async def query_webui_catalog(
+        self, project: Callable[[list[dict[str, Any]], list[dict[str, Any]]], _T], *, archived: bool | None = None,
+    ) -> _T:
+        """Validate global handles and display rows from the same committed snapshot."""
+        context = copy_context()
+
+        def read() -> _T:
+            with self._store.transaction(write=False):
+                rows = self._store.list_webui_metadata(archived=archived)
+                headers = self._store.list_handle_metadata() if rows else []
+            return context.run(project, rows, headers)
+
+        return await self._execute(None, read, operation_name="query_webui_catalog", write=False, barrier=False)
 
     async def rename_model_preset(self, old_name: str, new_name: str) -> int:
         """Rename persisted preset references in one owner-serialized transaction."""
@@ -1179,15 +1196,12 @@ class SessionState:
                     session is None or session.generation != expected_generation
                 ):
                     raise SessionConflictError("delete belongs to a replaced session")
-                rows = self._store.list_metadata()
+                transient_children: dict[str, list[str]] = {}
                 with self._cache_lock:
-                    rows.extend({"key": child.key, "metadata": child.metadata}
-                                for child in self._transients.values())
-                children: dict[str, list[str]] = {}
-                for row in rows:
-                    parent = row["metadata"].get(PARENT_SESSION_KEY)
-                    if isinstance(parent, str):
-                        children.setdefault(parent, []).append(row["key"])
+                    for child in self._transients.values():
+                        parent = child.metadata.get(PARENT_SESSION_KEY)
+                        if isinstance(parent, str):
+                            transient_children.setdefault(parent, []).append(child.key)
                 pending = [key]
                 removed: set[str] = set()
                 deleted = False
@@ -1196,7 +1210,8 @@ class SessionState:
                     if current in removed:
                         continue
                     removed.add(current)
-                    pending.extend(children.get(current, ()))
+                    pending.extend(self._store.child_session_keys(current))
+                    pending.extend(transient_children.get(current, ()))
                     deleted = self._store.delete(current) or deleted
                 return deleted, removed
 
@@ -1288,9 +1303,7 @@ class SessionState:
                 if old is not None:
                     session.policy = old.policy
                     session.metadata = deepcopy(old.metadata)
-                for name in (*_RESERVED_KEYS, "webui_recovery", "_last_summary", "_stopped_at_iteration_limit", EDIT_RECEIPT_KEY):
-                    session.metadata.pop(name, None)
-                for name in self._generation_exclusions:
+                for name in GENERATION_HISTORY_KEYS | self._generation_exclusions | {"_last_summary"}:
                     session.metadata.pop(name, None)
                 if session.policy.persist:
                     self._store.delete(key, preserve_archive=True)

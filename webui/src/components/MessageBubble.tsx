@@ -1,7 +1,6 @@
 import {
   useCallback,
   useContext,
-  useEffect,
   useId,
   useLayoutEffect,
   useMemo,
@@ -41,9 +40,8 @@ import { ContextCompactionNotice } from "@/components/thread/ContextCompactionNo
 import { UserMessageText } from "@/components/UserMessageText";
 import { linkMessageAttachments, type LinkedAttachment } from "@/lib/inline-attachments";
 import { HoverHint } from "@/components/ui/tooltip";
-import { useToast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
-import { copyTextToClipboard } from "@/lib/clipboard";
+import { useCopyFeedback } from "@/hooks/useCopyFeedback";
 import { fmtDateTime, formatMessageEndTime, formatMessageHoverTime } from "@/lib/format-time";
 import { toMediaAttachment } from "@/lib/media";
 import { matchingSlashCommand } from "@/lib/slash-command";
@@ -77,35 +75,7 @@ function ForkArrowIcon({ className }: { className?: string }) {
 
 function useMessageCopy(content: string) {
   const { t } = useTranslation();
-  const showToast = useToast();
-  const [copied, setCopied] = useState(false);
-  const copyResetRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyResetRef.current !== null) {
-        window.clearTimeout(copyResetRef.current);
-      }
-    };
-  }, []);
-
-  const onCopy = useCallback(() => {
-    void copyTextToClipboard(content).then((ok) => {
-      if (!ok) {
-        showToast?.({ message: t("fileActions.failed"), tone: "error", dedupeKey: "copy-failed" });
-        return;
-      }
-      setCopied(true);
-      if (copyResetRef.current !== null) {
-        window.clearTimeout(copyResetRef.current);
-      }
-      copyResetRef.current = window.setTimeout(() => {
-        setCopied(false);
-        copyResetRef.current = null;
-      }, 1_500);
-    });
-  }, [content, showToast, t]);
-
+  const { copied, copy: onCopy } = useCopyFeedback(content);
   const label = copied ? t("message.copiedReply") : t("message.copyReply");
   return { copied, label, onCopy };
 }
@@ -242,7 +212,7 @@ export function MessageBlockMenuActions({
       {(time || automation) && (
         <div data-message-block-metadata className={cn("leading-4 text-muted-foreground", sheet
           ? "mt-0.5 w-full border-t border-border/45 px-2 pt-1 text-xs"
-          : "flex max-w-full items-center gap-1 ps-[calc((var(--message-block-action-width)-0.875rem)/2)] text-[10px]")}>
+          : "flex max-w-full items-center gap-1 ps-[calc((var(--message-block-action-width)-0.875rem)/2)] text-ui-label")}>
           {time && !sheet ? <HoverHint content={fmtDateTime(timestamp)}>{time}</HoverHint> : time}
           {automation && (sheet
             ? <span data-automation-trigger className="flex min-h-[var(--message-block-control-size)] items-center break-words">{automation}</span>
@@ -545,7 +515,6 @@ const DEFAULT_COLLAPSIBLE_PADDING_BOTTOM_PX = 40;
 const COLLAPSE_SCROLL_TOP_INSET_PX = 48;
 
 interface UserTextCollapseLayout {
-  collapsible: boolean;
   fullTextHeight: number;
   collapsedTextHeight: number;
 }
@@ -584,13 +553,28 @@ function UserTextBubble({
   const [expandedForId, setExpandedForId] = useState<string | null>(null);
   const expanded = expandedForId === messageId;
   const editing = textEditor != null;
-  const isCollapsible = !editing && (layout?.collapsible ?? false);
+  const isCollapsible = !editing && layout !== null;
   const isCollapsed = isCollapsible && !expanded;
 
   useLayoutEffect(() => {
     const bubble = bubbleRef.current;
     if (!bubble || editing) return;
     const scroller = viewport?.scroller.current ?? null;
+
+    let watchingViewport = false;
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => measure());
+
+    const syncViewportWatch = (mayCollapse: boolean) => {
+      if (mayCollapse === watchingViewport) return;
+      watchingViewport = mayCollapse;
+      if (mayCollapse) {
+        if (scroller) observer?.observe(scroller);
+        window.addEventListener("resize", measure);
+      } else {
+        if (scroller) observer?.unobserve(scroller);
+        window.removeEventListener("resize", measure);
+      }
+    };
 
     const measure = () => {
       const currentBubble = bubbleRef.current;
@@ -610,11 +594,16 @@ function UserTextBubble({
       if (fullTextHeight <= 0) return;
 
       const naturalBubbleHeight = fullTextHeight + normalPaddingY;
+      // Only bubbles taller than the minimum collapse threshold can ever change state on viewport height changes.
+      syncViewportWatch(naturalBubbleHeight > MIN_USER_MESSAGE_COLLAPSE_THRESHOLD_PX);
       const collapseThreshold = Math.max(
         MIN_USER_MESSAGE_COLLAPSE_THRESHOLD_PX,
         Math.round(referenceHeight * USER_MESSAGE_COLLAPSE_THRESHOLD_RATIO),
       );
-      const collapsible = naturalBubbleHeight > collapseThreshold;
+      if (naturalBubbleHeight <= collapseThreshold) {
+        setLayout(null);
+        return;
+      }
       const collapsedPaddingY = content
         ? paddingTop + paddingBottom
         : paddingTop + DEFAULT_COLLAPSIBLE_PADDING_BOTTOM_PX;
@@ -628,22 +617,18 @@ function UserTextBubble({
       );
 
       setLayout((current) => (
-        current?.collapsible === collapsible
-        && current.fullTextHeight === fullTextHeight
+        current?.fullTextHeight === fullTextHeight
         && current.collapsedTextHeight === collapsedTextHeight
           ? current
-          : { collapsible, fullTextHeight, collapsedTextHeight }
+          : { fullTextHeight, collapsedTextHeight }
       ));
     };
 
     measure();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
     observer?.observe(contentRef.current ?? bubble);
-    if (scroller) observer?.observe(scroller);
-    window.addEventListener("resize", measure);
     return () => {
       observer?.disconnect();
-      window.removeEventListener("resize", measure);
+      if (watchingViewport) window.removeEventListener("resize", measure);
     };
   }, [contentKey, editing, isCollapsible, messageId, viewport]);
 
@@ -925,7 +910,7 @@ function ReasoningBubble({
       text={text}
       streaming={streaming}
       className={cn(
-        "animate-in fade-in-0 slide-in-from-top-1 duration-200",
+        "motion-safe:animate-in fade-in-0 slide-in-from-top-1 duration-200",
         hasBodyBelow && "mb-2",
       )}
     />

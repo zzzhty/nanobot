@@ -8,7 +8,7 @@ test("explicit visits reach open and newly connected tabs in the same order with
   ];
   const sessions = topics.map(({ id, title, prompt }) => ({ key: `websocket:${id}`, title, preview: prompt,
     created_at: "2025-01-02T10:00:00Z", updated_at: "2025-01-02T10:05:00Z" }));
-  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.setViewportSize({ width: 1440, height: 800 });
   await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
   const context = page.context();
   await context.addInitScript(() => localStorage.setItem("nanobot.locale", "en"));
@@ -63,7 +63,7 @@ test("explicit visits reach open and newly connected tabs in the same order with
     await page.getByRole("menuitem", { name: new RegExp(topic.title) }).click();
     await read(topic);
   };
-  const panel = page.getByRole("region", { name: "Active conversations" });
+  const panel = page.getByRole("region", { name: "Chats" });
   const viewed = (title: string) => panel.getByRole("button", { name: title, exact: true });
   await page.goto("/#/chat/websocket%3Arelease");
   await read(release);
@@ -71,8 +71,9 @@ test("explicit visits reach open and newly connected tabs in the same order with
   await select(guide);
   await expect(viewed(guide.title)).toBeVisible();
   const freshTab = await context.newPage();
+  await freshTab.setViewportSize({ width: 1440, height: 800 });
   await freshTab.goto(page.url());
-  const otherRows = freshTab.getByRole("region", { name: "Active conversations" }).getByRole("listitem");
+  const otherRows = freshTab.getByRole("region", { name: "Chats" }).getByRole("listitem");
   await expect(otherRows).toHaveText([guide.title]);
   now += 3_600_000;
   await page.clock.fastForward("01:00:00");
