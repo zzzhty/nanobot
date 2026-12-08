@@ -12,6 +12,7 @@ from loguru import logger
 
 from nanobot.bus.events import (
     INBOUND_META_MODEL_CONTROL,
+    INBOUND_META_TRIGGER_CONTROL,
     INBOUND_META_USER_SHELL,
     OUTBOUND_META_AGENT_UI,
     OutboundMessage,
@@ -38,7 +39,7 @@ from nanobot.bus.outbound_events import (
 from nanobot.bus.queue import MessageBus
 from nanobot.bus.runtime_events import SubagentTaskChanged
 from nanobot.command.results import message_text
-from nanobot.context_graph import ContextGraph, ContextGraphParts, graph_from_parts
+from nanobot.context_graph import ContextGraph, ContextGraphParts, ContextSnapshot, graph_from_parts
 from nanobot.context_sources import PromptSourcesEvent
 from nanobot.events import ModelRequestEvent
 from nanobot.pairing.events import PairingChanged
@@ -159,18 +160,36 @@ class WebUIOutboundDelivery:
         persistent = self._temporary_chats.should_persist_transcript(msg.chat_id)
         parts: ContextGraphParts | None = None
         graph: ContextGraph | None = None
+        snapshot: ContextSnapshot | None = None
         try:
             if isinstance(event, ModelRequestEvent):
-                parts = await self._context_graph.snapshot_parts(msg.chat_id, msg.metadata, persistent=persistent)
+                parts = await self._context_graph.snapshot_parts(
+                    msg.chat_id, msg.metadata, persistent=persistent,
+                    context_window_tokens=event.context_window_tokens,
+                )
             elif event.phase == "succeeded":
-                parts = await self._context_graph.reset(msg.chat_id, msg.metadata, persistent=persistent)
-            if parts is not None:
+                parts, window_tokens = await self._context_graph.reset_with_window(
+                    msg.chat_id, msg.metadata, persistent=persistent,
+                )
+                if parts is not None:
+                    graph = graph_from_parts(parts)
+                    if window_tokens is not None:
+                        snapshot = {
+                            "graph": graph,
+                            "estimated_tokens": sum(
+                                node["tokens"] for node in graph["nodes"] if node["state"] == "loaded"
+                            ),
+                            "context_window_tokens": window_tokens,
+                        }
+            if parts is not None and graph is None:
                 graph = graph_from_parts(parts)
         except Exception:
             logger.exception("Unable to observe context graph")
         if graph is None and isinstance(event, ModelRequestEvent):
             graph = {"nodes": [], "edges": []}
-        notification = project_notification(msg.chat_id, event, msg.metadata, context_graph=graph)
+        notification = project_notification(
+            msg.chat_id, event, msg.metadata, context_graph=graph, context_snapshot=snapshot,
+        )
         assert notification is not None
         return replace(notification, context_graph_parts=parts)
 
@@ -505,6 +524,15 @@ class WebUIOutboundDelivery:
             or not self._temporary_chats.should_persist_transcript(chat_id)
         ):
             return True
+        if (metadata or {}).get(INBOUND_META_TRIGGER_CONTROL) is True:
+            # The idle worker emits a completion; the inline (busy) path does not.
+            if phase == "complete" and event.get("outcome", "completed") == "completed":
+                return True
+            # Successful receipts bypass history. Retained diagnostics need a
+            # visible replay identity, not the hidden live request correlation.
+            turn_id = record.get("turn_id")
+            if isinstance(turn_id, str):
+                record["turn_id"] = "trigger:" + turn_id.removeprefix(WEBUI_SYSTEM_COMMAND_TURN_PREFIX)
         if deferred_receipt:
             # Let channel delivery retry storage failures with the original generation, before fanout.
             return await self._transcripts.append_many(chat_id, [record], metadata=metadata, raise_storage_errors=True)
@@ -604,6 +632,11 @@ class WebUIOutboundDelivery:
         notification_id = msg.event.notification_id if isinstance(msg.event, SideChannelReplyEvent) else None
         recipients = self._transport.webui_recipients(ChatAudience(msg.chat_id))
         body = await self._message_payload(msg, progress)
+        if (msg.metadata.get(INBOUND_META_TRIGGER_CONTROL) is True and isinstance(msg.event, CommandResultEvent)
+                and msg.event.created_trigger is not None):
+            body["command_result"] = {"command": msg.event.command, "trigger": msg.event.created_trigger}
+            await self._fanout(recipients, body, label=" ", on_sent=msg.confirm_sent if msg.sent is not None else None)
+            return
         guarded_receipt = notification_id is not None and bool(msg.metadata.get(HISTORY_GENERATION_METADATA_KEY))
         persisted = await self._persist_turn_transcript_event(
             msg.chat_id, body, metadata=msg.metadata,

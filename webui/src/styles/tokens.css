@@ -2,6 +2,11 @@
 @layer base {
   :root {
     color-scheme: light;
+    --font-reading: "Open Sans", sans-serif;
+    /* Media controls and theme samples must remain legible in either app theme. */
+    --media-paper: hsl(40 12% 98%);
+    --media-ink: hsl(240 4% 10%);
+    --sample-night: hsl(240 3% 19%);
     --content-link: #207781;
     --content-link-hover: #1b636e;
     --web-activity-link-hover: #164f58;
@@ -39,11 +44,9 @@
     --diff-added-foreground: #047857;
     --diff-deleted: rgb(244 63 94 / 0.09);
     --diff-deleted-foreground: #be123c;
-    --usage-token: 29 86% 56%;
     --session-handle-lightness: 0.5;
     --session-handle-chroma: 0.12;
     --temporary-control-active: #ef8e30;
-    --temporary-foreground: 17 88% 32%;
     --radius: 0.4375rem;
     --radius-mark: 0.25rem;
     --radius-compact: 0.5rem;
@@ -129,7 +132,6 @@
     --session-handle-lightness: 0.75;
     --session-handle-chroma: 0.11;
     --temporary-control-active: #ef8e30;
-    --temporary-foreground: 32 98% 73%;
     --sidebar: var(--card);
     --sidebar-foreground: 0 0% 98%;
     --sidebar-content: 240 3% 84%;

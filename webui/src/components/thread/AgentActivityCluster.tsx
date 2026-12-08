@@ -123,7 +123,7 @@ interface AgentActivityClusterProps {
   detailsId?: string;
 }
 
-export function AgentActivityCluster(props: AgentActivityClusterProps) {
+export const AgentActivityCluster = memo(function AgentActivityCluster(props: AgentActivityClusterProps) {
   const displayMode = useFileEditDisplayMode();
   const messages = useMemo(() => coalesceActivityMessages(props.messages), [props.messages]);
   const editsByMessage = useMemo(
@@ -181,7 +181,7 @@ export function AgentActivityCluster(props: AgentActivityClusterProps) {
       {items}
     </div>
   );
-}
+});
 
 function FoldedAgentActivity({
   messages,
@@ -770,7 +770,7 @@ function phaseStatus(phase: unknown): GenericToolStatus {
   return phase === "error" ? "error" : phase === "end" ? "done" : "running";
 }
 
-function ActivityTraceTimeline({
+const ActivityTraceTimeline = memo(function ActivityTraceTimeline({
   message,
   active,
   turnActive,
@@ -872,7 +872,7 @@ function ActivityTraceTimeline({
       {items}
     </>
   );
-}
+});
 
 function ExecSessionCheckGroup({ events, turnActive }: { events: ToolProgressEvent[]; turnActive: boolean }) {
   const { t } = useTranslation();
@@ -907,7 +907,7 @@ function ExecSessionRow({ event, turnActive }: { event: ToolProgressEvent; turnA
       active={model.active}
       tone={model.tone}
       label={formatActivityTarget(t, model.label, model.detail)}
-      detail={[model.observation, model.aside].filter(Boolean).join(" · ")}
+      detail={[model.observation, model.aside].filter(Boolean).join(", ")}
     />
   );
 }
@@ -1237,7 +1237,7 @@ function CliRunRow({ run, active, app }: {
           data-testid={`activity-cli-logo-${run.name.toLowerCase()}`}
           className={cn(
             "grid h-4 w-4 shrink-0 place-items-center overflow-hidden rounded-mark text-[6.5px] font-semibold text-white",
-            rowActive && "animate-pulse",
+            rowActive && "motion-safe:animate-pulse",
           )}
           style={{ backgroundColor: logoUrl ? "transparent" : color }}
           aria-hidden

@@ -1,3 +1,5 @@
+import { ClearSearch, SearchMark, SearchSummary, useSettledSearch } from "@/components/ui/search";
+import { SettingsSaveButton } from "@/components/settings/shared/SettingsSaveButton";
 import "./apps-settings.css";
 import { LoadingRing } from "@/components/ui/loading-ring";
 
@@ -19,7 +21,8 @@ import {
 } from "@/icons";
 import {
   forwardRef,
-  useEffect,
+  memo,
+  useEffect, useRef,
   useId,
   useMemo,
   useState,
@@ -29,6 +32,7 @@ import {
   type ReactNode,
   type SetStateAction,
 } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 
 import { CatalogSkeleton } from "@/components/settings/shared/CatalogSkeleton";
@@ -36,11 +40,11 @@ import { CatalogControls, CatalogFilter, CatalogToggle, CatalogToolbar } from "@
 import { ProxySettingsControl } from "@/components/settings/shared/ProxySettingsControl";
 
 import {
-  DismissibleStatusMessage,
   RestartRequiredNotice,
   SettingsSectionTitle,
 } from "@/components/settings/shared/SettingsControls";
 import { AgentPluginDialog } from "@/components/settings/system/AgentPluginDialog";
+import { CatalogLogoImage } from "./CatalogLogoImage";
 import {
   McpManagementDialog,
   type McpManagementTab,
@@ -55,10 +59,10 @@ import {
 import { Input } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Textarea } from "@/components/ui/textarea";
-import { LocalToastViewport, ToastProvider, useToast } from "@/components/ui/toast";
+import { LocalToastViewport, PersistentToast, ToastProvider, useToast } from "@/components/ui/toast";
 import { SettingsTextEditor } from "@/components/settings/shared/SettingsTextEditor";
 import { useLogoFallback } from "@/hooks/useLogoFallback";
-import { copyTextToClipboard } from "@/lib/clipboard";
+import { useCopyFeedback } from "@/hooks/useCopyFeedback";
 import { isGenericRepositoryLogoUrl, logoFallbackUrls } from "@/lib/provider-brand";
 import type {
   CliAppInfo,
@@ -78,6 +82,9 @@ type AppsCatalogItem =
   | { id: string; kind: "mcp"; preset: McpPresetInfo };
 type CustomMcpTransport = "stdio" | "streamableHttp" | "sse";
 type CustomMcpAuth = "none" | "oauth" | "headers";
+const EMPTY_MCP_FIELDS: Record<string, string> = {};
+// Load the first screen immediately, even in the two-column catalog.
+const INITIAL_CATALOG_LOGOS = 32;
 export const CLI_APPS_REFRESH_RETRY_MS = 2_000;
 export const CLI_APPS_REFRESH_MAX_RETRIES = 30;
 
@@ -133,7 +140,7 @@ export function AppsCatalogSettings({
   cliAppsLoading,
   mcpPresetsLoading,
   query,
-  showSearch = true,
+  showSearch = true, searchPending = false, searchRef,
   filter,
   cliActionKey,
   mcpActionKey,
@@ -181,6 +188,8 @@ export function AppsCatalogSettings({
   mcpPresetsLoading: boolean;
   query: string;
   showSearch?: boolean;
+  searchPending?: boolean;
+  searchRef?: React.RefObject<HTMLInputElement>;
   filter: AppsCatalogFilter;
   cliActionKey: string | null;
   mcpActionKey: string | null;
@@ -228,7 +237,10 @@ export function AppsCatalogSettings({
     { value: "plugins", label: tx("settings.apps.filterPlugins", "Plugins") },
     { value: "mcp", label: tx("settings.apps.filterMcp", "MCP") },
   ] as const;
-  const normalizedQuery = query.trim().toLowerCase();
+  const localSearch = useSettledSearch(showSearch ? query : "");
+  const localSearchRef = useRef<HTMLInputElement>(null);
+  const input = searchRef ?? localSearchRef;
+  const normalizedQuery = (showSearch ? localSearch.query : query).trim().toLowerCase();
   const installedCliNames = new Set((cliApps?.apps ?? []).filter((app) => app.installed).map((app) => app.name));
   const managedPlugins = new Map(
     (mcpPresets?.presets ?? [])
@@ -287,9 +299,12 @@ export function AppsCatalogSettings({
     : "";
   return (
     <div className="catalog-section">
+      <SearchSummary query={normalizedQuery} pending={loading || searchPending || localSearch.pending} count={items.length} />
       <CatalogToolbar search={showSearch ? {
+        ...localSearch.inputProps, inputRef: input,
         value: query,
         onChange: (event) => onQueryChange(event.target.value),
+        onClear: () => { onQueryChange(""); input.current?.focus(); },
         placeholder: t("settings.apps.searchPlaceholder"),
       } : undefined}>
         <CatalogControls>
@@ -299,16 +314,16 @@ export function AppsCatalogSettings({
             onChange={(ready) => onFilterChange({ ...filter, status: ready ? "ready" : "all" })} />
         </CatalogControls>
       </CatalogToolbar>
-      <LocalToastViewport surface="catalog" />
-      <div role="status" className="sr-only">{oauthStatusAnnouncement}</div>
-
-      {statusMessage ? (
-        <DismissibleStatusMessage
-          message={statusMessage}
-          isError={false}
-          onDismiss={onDismissStatus}
-        />
-      ) : null}
+      <LocalToastViewport surface="catalog">
+        {statusMessage ? (
+          <PersistentToast
+            tone="success"
+            message={statusMessage}
+            secondaryAction={{ label: t("common.dismiss"), run: onDismissStatus }}
+          />
+        ) : null}
+      </LocalToastViewport>
+      <div role="status" aria-label={t("settings.oauth.authentication")} className="sr-only">{oauthStatusAnnouncement}</div>
 
       {focusedApp ? (
         <CliAppReadyPanel app={focusedApp} showBrandLogos={showBrandLogos} onBackToChat={onBackToChat} />
@@ -332,16 +347,17 @@ export function AppsCatalogSettings({
                 : tx("settings.apps.featured", "Tools")}
           </SettingsSectionTitle>
           <span className="text-[12px] tabular-nums text-muted-foreground">
-            {loading ? "—" : items.length}
+            {loading ? "-" : items.length}
           </span>
         </div>
         {items.length ? (
           <div className="grid grid-cols-1 gap-x-10 gap-y-1 py-3 xl:grid-cols-2">
-            {items.map((item) =>
+            {items.map((item, index) =>
               item.kind === "cli" ? (
-                <CliAppsCatalogRow
+                <CliAppsCatalogRow t={t} searchQuery={normalizedQuery}
                   key={item.id}
                   app={item.app}
+                  deferLogo={index >= INITIAL_CATALOG_LOGOS}
                   plugin={item.app.installed ? managedPlugins.get(item.app.name) : undefined}
                   actionKey={cliActionKey}
                   pluginActionKey={mcpActionKey}
@@ -350,15 +366,16 @@ export function AppsCatalogSettings({
                   onPluginAction={onMcpAction}
                 />
               ) : (
-                <McpAppsCatalogRow
+                <McpAppsCatalogRow t={t} searchQuery={normalizedQuery}
                   key={item.id}
                   preset={item.preset}
+                  deferLogo={index >= INITIAL_CATALOG_LOGOS}
                   managementOpen={managedName === item.preset.name}
                   onManage={setManagedName}
                   openConnection={setupName === item.preset.name}
                   onConnectionOpened={onSetupOpened}
                   onConfigureProxy={onConfigureProxy}
-                  values={mcpFieldValues[item.preset.name] ?? {}}
+                  values={mcpFieldValues[item.preset.name] ?? EMPTY_MCP_FIELDS}
                   actionKey={mcpActionKey}
                   oauthFlow={mcpOAuthFlow?.name === item.preset.name ? mcpOAuthFlow : null}
                   oauthPopupBlocked={mcpOAuthPopupBlocked}
@@ -385,16 +402,9 @@ export function AppsCatalogSettings({
         ) : mcpPresets && (filter.kind === "mcp" || cliApps) ? (
           <div className="px-3 py-12 text-center text-sm text-muted-foreground">
             <p>{emptyTitle}</p>
-            {hiddenByReadyFilter ? null : normalizedQuery ? (
-              <Button
-                type="button"
-                variant="outline"
-                className="mt-4 rounded-full"
-                onClick={() => onQueryChange("")}
-              >
-                {tx("settings.apps.clearSearch", "Clear search")}
-              </Button>
-            ) : filter.kind === "mcp" || filter.kind === "plugins" ? (
+            {hiddenByReadyFilter ? (
+              <ClearSearch label={t("common.clearFilter")} onClick={() => onFilterChange({ ...filter, status: "all" })} />
+            ) : !normalizedQuery && (filter.kind === "mcp" || filter.kind === "plugins") ? (
               <p className="mx-auto mt-2 max-w-[28rem] text-[12px] leading-5">
                 {filter.kind === "mcp"
                   ? tx("settings.apps.emptyIntegrationsHint", "Add a custom MCP server below")
@@ -422,6 +432,9 @@ export function AppsCatalogSettings({
 }
 
 function CliAppsCatalogRow({
+  t,
+  searchQuery,
+  deferLogo,
   app,
   plugin,
   actionKey,
@@ -430,15 +443,17 @@ function CliAppsCatalogRow({
   onAction,
   onPluginAction,
 }: {
+  t: TFunction;
+  searchQuery: string;
   app: CliAppInfo;
   plugin?: McpPresetInfo;
+  deferLogo: boolean;
   actionKey: string | null;
   pluginActionKey: string | null;
   showBrandLogos: boolean;
   onAction: (action: "install" | "update" | "uninstall" | "test", name: string) => void;
   onPluginAction: (action: "enable" | "disable", name: string) => void;
 }) {
-  const { t } = useTranslation();
   const [pluginOpen, setPluginOpen] = useState(false);
   const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
   const installBusy = actionKey === `install:${app.name}`;
@@ -449,14 +464,14 @@ function CliAppsCatalogRow({
   const description = app.description || app.requires || app.entry_point || app.name;
 
   return (
-    <article className="apps-catalog-row group flex min-w-0 items-center gap-3 rounded-control px-3 py-3 transition-colors settings-hover">
-      <CliAppLogo app={app} showBrandLogos={showBrandLogos} />
+    <article className="apps-catalog-row flex min-w-0 items-center gap-3 px-3 py-3">
+      <CliAppLogo app={app} showBrandLogos={showBrandLogos} defer={deferLogo} />
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-baseline gap-2">
-          <h3 className="truncate text-[14px] font-semibold leading-5 text-foreground">{app.display_name}</h3>
+          <h3 className="truncate text-[14px] font-semibold leading-5 text-foreground"><SearchMark text={app.display_name} query={searchQuery} /></h3>
           <AppsTypeBadge>{tx("settings.apps.cliLabel", "App")}</AppsTypeBadge>
         </div>
-        <p className="mt-0.5 truncate text-[12.5px] leading-5 text-muted-foreground">{description}</p>
+        <p className="mt-0.5 truncate text-[12.5px] leading-5 text-muted-foreground"><SearchMark text={description} query={searchQuery} /></p>
         {plugin?.enabled === false ? (
           <button type="button" onClick={() => setPluginOpen(true)} className="text-left text-[12px] font-medium text-destructive underline">
             {tx("settings.apps.pluginDisabled", "Agent Plugin disabled")}
@@ -539,7 +554,10 @@ function CliAppsCatalogRow({
   );
 }
 
-function McpAppsCatalogRow({
+const McpAppsCatalogRow = memo(function McpAppsCatalogRow({
+  t,
+  searchQuery,
+  deferLogo,
   managementOpen,
   onManage,
   openConnection = false,
@@ -564,7 +582,10 @@ function McpAppsCatalogRow({
   onOAuthComplete,
   onToolsChange,
 }: {
+  t: TFunction;
+  searchQuery: string;
   managementOpen: boolean;
+  deferLogo: boolean;
   onManage: (name: string | null) => void;
   openConnection?: boolean;
   onConnectionOpened?: () => void;
@@ -588,7 +609,6 @@ function McpAppsCatalogRow({
   onOAuthComplete: () => void;
   onToolsChange: (name: string, enabledTools: string[]) => void;
 }) {
-  const { t } = useTranslation();
   const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
   const setManagementOpen = (open: boolean) => onManage(open ? preset.name : null);
   const [managementTab, setManagementTab] = useState<McpManagementTab>("overview");
@@ -665,10 +685,10 @@ function McpAppsCatalogRow({
           onClick={() => openManagement()}
           className="flex min-w-0 flex-[1_1_6rem] items-center gap-3 rounded-control text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-        <McpPresetLogo preset={preset} showBrandLogos={showBrandLogos} />
+        <McpPresetLogo preset={preset} showBrandLogos={showBrandLogos} defer={deferLogo} />
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-baseline gap-2">
-            <h3 className="truncate text-[14px] font-semibold leading-5 text-foreground">{preset.display_name}</h3>
+            <h3 className="truncate text-[14px] font-semibold leading-5 text-foreground"><SearchMark text={preset.display_name} query={searchQuery} /></h3>
             {showTypeBadge ? (
               <AppsTypeBadge>
                 {agentPlugin
@@ -690,7 +710,7 @@ function McpAppsCatalogRow({
               <TriangleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
             ) : null}
             <span className="truncate">
-              {connecting ? t("settings.mcp.connectingLabel") : runtimeFailed ? failureLabel : detail}
+              {connecting ? t("settings.mcp.connectingLabel") : runtimeFailed ? failureLabel : <SearchMark text={detail} query={searchQuery} />}
             </span>
             {!connecting && !runtimeFailed && agentPlugin && description && preset.requires ? (
               <span className="min-w-0 truncate">{preset.requires}</span>
@@ -876,7 +896,7 @@ function McpAppsCatalogRow({
               size="sm"
               variant="outline"
               onClick={onOAuthOpen}
-              className="h-9 w-full rounded-full px-3 text-[12px] font-semibold sm:w-auto"
+              className="h-9 w-full rounded-full ps-4 pe-3 text-[12px] font-semibold sm:w-auto"
             >
               {tx("settings.mcp.continueSignIn", "Continue sign-in")}
               <ExternalLink className="ml-1.5 h-3.5 w-3.5" aria-hidden />
@@ -885,7 +905,7 @@ function McpAppsCatalogRow({
               type="submit"
               size="sm"
               disabled={oauthCompleting}
-              className="h-9 w-full rounded-full px-3 text-[12px] font-semibold sm:w-auto"
+              className="h-9 w-full rounded-full px-4 text-[12px] font-semibold sm:w-auto"
             >
               {oauthCompleting ? (
                 <LoadingRing className="mr-1.5 h-3.5 w-3.5" />
@@ -912,7 +932,7 @@ function McpAppsCatalogRow({
               size="sm"
               variant="outline"
               onClick={onOAuthOpen}
-              className="h-8 rounded-full px-3 text-[12px] font-semibold"
+              className="h-8 rounded-full ps-3.5 pe-3 text-[12px] font-semibold"
             >
               {tx("settings.mcp.continueSignIn", "Continue sign-in")}
               <ExternalLink className="ml-1.5 h-3.5 w-3.5" aria-hidden />
@@ -949,11 +969,11 @@ function McpAppsCatalogRow({
       ) : null}
     </article>
   );
-}
+});
 
 function AppsTypeBadge({ children }: { children: ReactNode }) {
   return (
-    <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
+    <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-ui-label font-medium leading-none text-muted-foreground">
       {children}
     </span>
   );
@@ -995,7 +1015,7 @@ const AppsActionButton = forwardRef<HTMLButtonElement, AppsActionButtonProps>(
         className={cn(
           "rounded-full text-muted-foreground transition-colors",
           visibleLabel
-            ? "h-8 w-auto gap-1.5 px-3 text-[12px] font-semibold"
+            ? "h-8 w-auto gap-1.5 ps-3 pe-3.5 text-[12px] font-semibold"
             : "h-9 w-9",
           tone === "installed" && "bg-transparent hover:text-foreground",
           tone === "danger" && "bg-transparent hover:text-destructive",
@@ -1057,6 +1077,14 @@ function appsSearchText(item: AppsCatalogItem): string {
   ]
     .join(" ")
       .toLowerCase();
+}
+
+function hasImportServers(source: string): boolean {
+  try {
+    const config = JSON.parse(source);
+    const servers = config?.mcpServers ?? config;
+    return Boolean(servers && typeof servers === "object" && !Array.isArray(servers) && Object.keys(servers).length);
+  } catch { return false; }
 }
 
 function McpCustomServerPanel({
@@ -1128,7 +1156,7 @@ function McpCustomServerPanel({
             size="sm"
             variant={activeMode === "custom" ? "default" : "outline"}
             onClick={() => setActiveMode((mode) => (mode === "custom" ? null : "custom"))}
-            className="h-8 rounded-full px-3 text-[12px] font-semibold"
+            className="h-8 rounded-full ps-3 pe-3.5 text-[12px] font-semibold"
           >
             <McpIcon className="mr-1.5 h-3.5 w-3.5" aria-hidden />
             {tx("settings.mcp.customAction", "Custom")}
@@ -1138,7 +1166,7 @@ function McpCustomServerPanel({
             size="sm"
             variant={activeMode === "import" ? "default" : "outline"}
             onClick={() => setActiveMode((mode) => (mode === "import" ? null : "import"))}
-            className="h-8 rounded-full px-3 text-[12px] font-semibold"
+            className="h-8 rounded-full ps-3 pe-3.5 text-[12px] font-semibold"
           >
             <ImportIcon className="mr-1.5 h-3.5 w-3.5" aria-hidden />
             {tx("settings.mcp.importAction", "Import")}
@@ -1267,10 +1295,10 @@ function McpCustomServerPanel({
             size="sm"
             variant="ghost"
             onClick={() => setAdvancedOpen((open) => !open)}
-            className="mt-2 h-8 rounded-full px-2 text-[12px] font-medium text-muted-foreground hover:text-foreground"
+            className="mt-2 h-8 rounded-full px-3 text-[12px] font-medium text-muted-foreground hover:text-foreground"
           >
             <ChevronDown
-              className={cn("mr-1.5 h-3.5 w-3.5 transition-transform", advancedOpen ? "rotate-180" : "")}
+              className={cn("mr-1.5 h-3.5 w-3.5 motion-safe:transition-transform", advancedOpen ? "rotate-180" : "")}
               aria-hidden
             />
             {advancedOpen
@@ -1321,17 +1349,18 @@ function McpCustomServerPanel({
             </div>
           ) : null}
 
-          <div className="mt-3 flex justify-end">
-            <Button
+          <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+            <SettingsSaveButton
               type="button"
               size="sm"
-              onClick={onSave}
-              disabled={!canSave || customBusy}
+              onSave={onSave} disabled={customBusy}
+              reason={!canSave && (!form.name.trim() ? t("common.nameRequired", "Enter a name.") : remote
+                ? tx("settings.mcp.enterUrl", "Enter the server URL.") : tx("settings.mcp.enterCommand", "Enter the server command."))}
               className="h-9 w-full rounded-full px-4 text-[12.5px] font-semibold sm:w-auto"
             >
               {customBusy ? <LoadingRing className="mr-1.5 h-3.5 w-3.5" /> : <Check className="mr-1.5 h-3.5 w-3.5" aria-hidden />}
               {tx("settings.mcp.saveCustom", "Save MCP server")}
-            </Button>
+            </SettingsSaveButton>
           </div>
         </div>
       ) : null}
@@ -1348,16 +1377,16 @@ function McpCustomServerPanel({
                 placeholder={'{"mcpServers":{"docs":{"command":"npx","args":["-y","docs-mcp"]}}}'}
               />
             </label>
-            <Button
+            <SettingsSaveButton
               type="button"
               size="sm"
-              onClick={onImportConfig}
-              disabled={!configImport.trim() || importBusy}
+              onSave={onImportConfig} disabled={importBusy}
+              reason={!hasImportServers(configImport) && tx("settings.mcp.enterImportConfig", "Enter a JSON configuration with at least one MCP server.")}
               className="h-9 shrink-0 rounded-full px-4 text-[12.5px] font-semibold"
             >
               {importBusy ? <LoadingRing className="mr-1.5 h-3.5 w-3.5" /> : <ImportIcon className="mr-1.5 h-3.5 w-3.5" aria-hidden />}
               {tx("settings.mcp.importConfig", "Import")}
-            </Button>
+            </SettingsSaveButton>
           </div>
         </div>
       ) : null}
@@ -1418,11 +1447,13 @@ function mcpPresetStatusLabel(
 function McpPresetLogo({
   preset,
   showBrandLogos,
+  defer,
   compact = false,
 }: {
   preset: McpPresetInfo;
   showBrandLogos: boolean;
   compact?: boolean;
+  defer?: boolean;
 }) {
   const bg = preset.brand_color || "hsl(var(--muted))";
   const logoUrls = useMemo(() => logoFallbackUrls(preset.logo_url), [preset.logo_url]);
@@ -1443,7 +1474,7 @@ function McpPresetLogo({
           compact ? "h-10 w-10 rounded-control" : "h-9 w-9 rounded-[10px]",
         )}
       >
-        <img
+        <CatalogLogoImage defer={defer}
           src={logoUrl}
           alt=""
           decoding="async"
@@ -1481,21 +1512,11 @@ function CliAppReadyPanel({
   onBackToChat: () => void;
 }) {
   const { t } = useTranslation();
-  const showToast = useToast();
-  const [copied, setCopied] = useState(false);
   const prompt = t("settings.cliApps.readyPrompt", {
     name: app.name,
     defaultValue: "Use @{{name}} to inspect what this CLI can do.",
   });
-  const copyPrompt = async () => {
-    const copied = await copyTextToClipboard(prompt);
-    setCopied(copied);
-    if (copied) {
-      window.setTimeout(() => setCopied(false), 1400);
-    } else {
-      showToast?.({ tone: "error", message: t("fileActions.failed"), dedupeKey: "settings:apps:copy-prompt" });
-    }
-  };
+  const { copied, copy: copyPrompt } = useCopyFeedback(prompt, 1400);
 
   return (
     <section className="rounded-control bg-settings-surface px-4 py-3">
@@ -1506,7 +1527,7 @@ function CliAppReadyPanel({
             <h3 className="truncate text-[14px] font-semibold leading-5 text-foreground">
               {app.display_name}
             </h3>
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted ps-2 pe-2.5 py-0.5 text-ui-label font-medium text-muted-foreground">
               <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-300" aria-hidden />
               {t("settings.cliApps.readyStatus", { defaultValue: "Ready" })}
             </span>
@@ -1523,7 +1544,7 @@ function CliAppReadyPanel({
             size="sm"
             variant="ghost"
             onClick={copyPrompt}
-            className="h-8 rounded-full px-3 text-[12px] font-medium text-muted-foreground settings-hover hover:text-foreground"
+            className="h-8 rounded-full px-3.5 text-[12px] font-medium text-muted-foreground settings-hover hover:text-foreground"
           >
             {copied ? <Check className="mr-1.5 h-3.5 w-3.5" aria-hidden /> : null}
             {copied
@@ -1534,7 +1555,7 @@ function CliAppReadyPanel({
             type="button"
             size="sm"
             onClick={onBackToChat}
-            className="h-8 rounded-full px-3 text-[12px] font-semibold"
+            className="h-8 rounded-full ps-3.5 pe-2.5 text-[12px] font-semibold"
           >
             {t("settings.cliApps.openChat", { defaultValue: "Open chat" })}
             <ChevronRight className="ml-1.5 h-3.5 w-3.5" aria-hidden />
@@ -1545,7 +1566,7 @@ function CliAppReadyPanel({
   );
 }
 
-function CliAppLogo({ app, showBrandLogos }: { app: CliAppInfo; showBrandLogos: boolean }) {
+function CliAppLogo({ app, showBrandLogos, defer }: { app: CliAppInfo; showBrandLogos: boolean; defer?: boolean }) {
   const logoUrls = useMemo(
     () => (isGenericRepositoryLogoUrl(app.logo_url) ? [] : logoFallbackUrls(app.logo_url)),
     [app.logo_url],
@@ -1578,7 +1599,7 @@ function CliAppLogo({ app, showBrandLogos }: { app: CliAppInfo; showBrandLogos: 
         {initials}
       </span>
       {showRemoteLogo ? (
-        <img
+        <CatalogLogoImage defer={defer}
           src={logoUrl}
           alt=""
           decoding="async"

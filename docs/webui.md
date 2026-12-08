@@ -67,6 +67,8 @@ In a Mac desktop window with the red, yellow, and green buttons next to the tool
 
 Each topic in the sidebar keeps its own history, title, project folder, and linked automations. Use **New topic** for a fresh context, or **Fork** to branch off an existing conversation without changing the original.
 
+The agent can name a saved topic once the task is clear, or rename it when you switch tasks. Follow-up questions usually keep the same name. Rename the topic yourself to keep a fixed label. Until a title is set, the sidebar shows the opening message, shortened to one line.
+
 - **Organize:** Drag topics to reorder them, or use **Rename** to edit a title inline. Renaming, archiving, and deleting update the list immediately. Use **Undo** on the notice to reverse an archive or cancel a pending deletion. If a topic has linked automations, review them before confirming deletion.
 - **Bulk actions:** Choose **Select** in a topic's menu to archive or delete multiple topics at once (press `Esc` to exit selection mode). Archived topics disappear from the ordinary list in every connected window. To bring one back, choose **Show archived** and restore it from its menu. Archiving keeps the conversation history and does not stop running tasks. If you archive a new topic before sending its first message, it disappears without an archived entry. This also works with unsent text or attachments. Choose **Undo** in the notification to get the topic and its draft back. In a split view, archiving a conversation removes just its pane from the group. The remaining panes stay open.
 - **Delete with undo:** Deleting a topic hides it with an 8-second **Undo** window. Topics with linked automations pause for confirmation in the toast before starting the undo countdown.
@@ -86,13 +88,17 @@ Open a topic's menu and choose **Create group** to arrange up to four topics sid
 
 Selecting a pane targets the composer at that topic. Grouping only arranges panes—it does not merge topic histories. To pull context from another topic, mention it with `@`.
 
-### Active conversations
+<a id="active-conversations"></a>
 
-Use **Active conversations** to return to a conversation, even one already visible in a pane. Each row shows why it is there, such as a reply in progress or a new reply waiting. Status changes keep a conversation in place; new entries appear at the bottom. Archiving a conversation removes it from the list. When you archive the conversation you're viewing, you stay in the same split group if another pane remains. Otherwise, nanobot opens the first conversation in panel order from the same project that needs attention or has a new reply. If none qualifies, you return to Overview.
+### Chats
+
+Use **Chats** to return to a recent conversation or one that needs attention, even if it is already visible in a pane. Each row shows why it is there, such as a reply in progress or a new reply waiting. Status changes keep a conversation in place; new entries appear at the bottom. Archiving a conversation removes it from the list. When you archive the conversation you're viewing, you stay in the same split group if another pane remains. Otherwise, nanobot opens the first conversation in panel order from the same project that needs attention or has a new reply. If none needs attention or has a new reply, nanobot opens the first remaining chat in the same project, then looks in other projects. You return to Overview only when no active chats remain.
 
 Opening a saved conversation on your computer also adds it to the list on your phone if both are connected to the same gateway. Refreshing or switching devices preserves the order. Opening an existing entry keeps its place and renews its 8-hour **Recently viewed** window; a page refresh or an open background tab does not. Messaging has a separate 30-minute **Recently active** window. Temporary conversations stay on the device where you started them.
 
-On desktop, the panel appears automatically when there are active conversations and disappears when the list is empty. Choose **Unpin panel** to use the count in the top bar instead. If you choose **Pin panel** yourself, the panel stays open even when empty. Drag its header or use the arrow keys on the six-dot handle to move it. The browser remembers your choice and the panel position. On mobile, tap the count to open the list.
+On desktop, the panel appears automatically when there are active conversations and disappears when the list is empty. Choose **Unpin panel** to use the count in the top bar instead. Hover over the count to preview the list without leaving your draft, then move down to select a conversation. Click the count or press Enter on it to keep the list open. Use Tab to move through its controls and Escape to return to the count.
+
+If you choose **Pin panel** yourself, the panel stays open even when empty. Drag its header or use the arrow keys on the six-dot handle to move it. The browser remembers your choice and the panel position. On mobile, tap the count to open the list.
 
 ### Model options for a topic
 

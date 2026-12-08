@@ -579,7 +579,6 @@ function PresetPill({
 }) {
   const showLabel = !iconOnly || needsSetup;
   const labelRef = useRef<HTMLSpanElement | null>(null);
-  const [labelOverflows, setLabelOverflows] = useState(false);
   const inferredProvider = needsSetup
     ? null
     : provider || inferProviderFromModelName(modelDetail || label);
@@ -587,11 +586,12 @@ function PresetPill({
   useLayoutEffect(() => {
     const node = labelRef.current;
     if (!node) return;
-    const update = () => setLabelOverflows(node.scrollWidth > node.clientWidth + 1);
-    update();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
-    observer?.observe(node);
-    return () => observer?.disconnect();
+    const update = () => node.toggleAttribute("data-overflow", node.scrollWidth > node.clientWidth + 1);
+    if (typeof ResizeObserver === "undefined") { update(); return; }
+    // The initial resize delivery already has layout. The fade changes paint only.
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
   }, [label, showLabel]);
 
   return (
@@ -605,11 +605,13 @@ function PresetPill({
         compactMeta
           ? cn(
               "border border-transparent bg-transparent text-[12px] hover:bg-foreground/[0.04]",
-              iconOnly && !needsSetup ? "justify-center px-1.5" : "gap-1.5 px-1.5",
+              iconOnly && !needsSetup ? "justify-center px-1.5" : needsSetup ? "px-2.5" : "gap-1.5 ps-2 pe-2.5",
             )
           : cn(
               "border border-border/55 bg-card",
-              isHero ? "gap-1.5 px-2.5 text-[12px]" : "gap-2 px-3 text-[12.5px]",
+              isHero
+                ? cn("gap-1.5 text-[12px]", needsSetup ? "px-3.5" : "ps-2.5 pe-3.5")
+                : cn("gap-2 text-[12.5px]", needsSetup ? "px-4" : "ps-3 pe-4"),
             ),
         needsSetup && "composer-model-pill-setup",
         offset !== undefined && "composer-model-pill-dock",
@@ -632,10 +634,7 @@ function PresetPill({
       {showLabel ? (
         <span
           ref={labelRef}
-          className={cn(
-            "thread-composer-model-label min-w-0 overflow-hidden whitespace-nowrap text-center",
-            labelOverflows && "thread-composer-model-label-fade",
-          )}
+          className="thread-composer-model-label min-w-0 overflow-hidden whitespace-nowrap text-center leading-[1.25]"
         >
           {needsSetup ? <SetupPromptLabel label={label} /> : label}
         </span>

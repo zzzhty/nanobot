@@ -11,6 +11,7 @@ import {
   ModelsIcon,
   OverviewIcon,
   RestartIcon,
+  StopIcon,
   SystemIcon,
   type IconComponent,
 } from "@/icons";
@@ -61,6 +62,8 @@ interface SettingsSidebarProps {
   onSelectSection: (section: SettingsSectionKey) => void;
   onBackToChat: () => void;
   onLogout?: () => void;
+  onStopInstance?: (trigger: HTMLButtonElement) => void;
+  stopDisabled?: boolean;
   hostChromeInset?: boolean;
   onRestart?: () => void;
   isRestarting?: boolean;
@@ -76,6 +79,8 @@ export function SettingsSidebar(props: SettingsSidebarProps) {
     onSelectSection,
     onBackToChat,
     onLogout,
+    onStopInstance,
+    stopDisabled,
     hostChromeInset,
     onRestart,
     isRestarting,
@@ -163,28 +168,28 @@ export function SettingsSidebar(props: SettingsSidebarProps) {
 
       <div className="mt-4 grid gap-1 border-t border-border/35 pt-4 dark:border-white/[0.06]">
         {onRestart ? (
-          <>
-            {restartPending ? (
-              <p id="settings-restart-status" role="status" className="sr-only">
-                {t("settings.status.savedRestartApply")}
-              </p>
-            ) : null}
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={onRestart}
-              disabled={isRestarting}
-              aria-describedby={restartPending ? "settings-restart-status" : undefined}
-              className={cn(SIDEBAR_ROW, "settings-hover",
-                restartPending && !isRestarting
-                  ? "settings-restart-pending text-orange-600 hover:text-orange-700 dark:text-orange-400 dark:hover:text-orange-300"
-                  : "text-sidebar-content hover:text-foreground")}
-            >
-              {isRestarting ? <LoadingRing className="h-4 w-4" />
-                : <RestartIcon className="h-4 w-4" aria-hidden />}
-              <span>{restartLabel}</span>
-            </Button>
-          </>
+          <Button
+            type="button"
+            variant="ghost"
+            onClick={onRestart}
+            disabled={isRestarting}
+            aria-describedby={restartPending ? "settings-restart-status" : undefined}
+            className={cn(SIDEBAR_ROW, "settings-hover",
+              restartPending && !isRestarting
+                ? "settings-restart-pending text-orange-600 hover:text-orange-700 dark:text-orange-400 dark:hover:text-orange-300"
+                : "text-sidebar-content hover:text-foreground")}
+          >
+            {isRestarting ? <LoadingRing className="h-4 w-4" />
+              : <RestartIcon className="h-4 w-4" aria-hidden />}
+            <span>{restartLabel}</span>
+          </Button>
+        ) : null}
+        {onStopInstance ? (
+          <Button type="button" variant="ghost" onClick={(event) => onStopInstance(event.currentTarget)} disabled={stopDisabled}
+            className={cn(SIDEBAR_ROW, "text-sidebar-content hover:bg-destructive/10 hover:text-destructive")}>
+            <StopIcon className="h-4 w-4" aria-hidden />
+            <span>{t("app.system.stopInstance")}</span>
+          </Button>
         ) : null}
         {onLogout ? (
           <Button
@@ -210,6 +215,9 @@ function MobileSettingsNavigation({
   restartLabel,
   onSelectSection,
   onBackToChat,
+  onLogout,
+  onStopInstance,
+  stopDisabled,
   hostChromeInset,
   onRestart,
   isRestarting,
@@ -224,7 +232,9 @@ function MobileSettingsNavigation({
   const { t } = useTranslation();
   const hostNavigation = useContext(HostNavigationContext);
   const [open, setOpen] = useState(false);
+  const menuTrigger = useRef<HTMLButtonElement>(null);
   const restart = () => { setOpen(false); onRestart?.(); };
+  const logout = () => { setOpen(false); onLogout?.(); };
   const restartTone = restartPending && !isRestarting
     ? "text-orange-600 hover:text-orange-700 dark:text-orange-400 dark:hover:text-orange-300"
     : "text-muted-foreground hover:text-foreground";
@@ -255,7 +265,7 @@ function MobileSettingsNavigation({
         ) : <span aria-hidden />}
         <DropdownMenu open={open} onOpenChange={setOpen} modal={false}>
           <DropdownMenuTrigger asChild>
-            <Button type="button" variant="ghost"
+            <Button ref={menuTrigger} type="button" variant="ghost"
               aria-label={`${t("settings.sidebar.title")}: ${activeLabel}`}
               className="h-9 min-w-0 max-w-full justify-self-center gap-1.5 px-2.5 text-[14.5px] font-medium"
             >
@@ -284,12 +294,30 @@ function MobileSettingsNavigation({
                 </DropdownMenuItem>
               );
             })}
-            {onRestart ? <>
-              <DropdownMenuSeparator />
+            {onRestart || onStopInstance || onLogout ? <DropdownMenuSeparator /> : null}
+            {onRestart ? (
               <DropdownMenuItem disabled={isRestarting} onSelect={restart}
                 className={cn("min-h-11 gap-3 text-sm font-normal", restartTone)}
               >{restartIcon}{restartLabel}</DropdownMenuItem>
-            </> : null}
+            ) : null}
+            {onStopInstance ? (
+              <DropdownMenuItem disabled={stopDisabled} onSelect={() => {
+                setOpen(false);
+                if (menuTrigger.current) onStopInstance(menuTrigger.current);
+              }}
+                className="min-h-11 gap-3 text-sm font-normal text-sidebar-content focus:bg-destructive/10 focus:text-destructive">
+                <StopIcon className="h-4 w-4" aria-hidden />
+                <span>{t("app.system.stopInstance")}</span>
+              </DropdownMenuItem>
+            ) : null}
+            {onLogout ? (
+              <DropdownMenuItem onSelect={logout}
+                className="min-h-11 gap-3 text-sm font-normal text-sidebar-content hover:bg-destructive/10 hover:text-destructive focus:bg-destructive/10 focus:text-destructive"
+              >
+                <LogOut className="h-4 w-4" aria-hidden />
+                <span>{t("app.account.logout")}</span>
+              </DropdownMenuItem>
+            ) : null}
           </DropdownMenuContent>
         </DropdownMenu>
         {!hideHostSwitcher && hostNavigation && <HostSwitcher collapsed />}

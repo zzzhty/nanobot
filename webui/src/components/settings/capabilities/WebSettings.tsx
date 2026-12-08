@@ -8,6 +8,7 @@ import { ProviderPicker } from "@/components/settings/shared/ModelControls";
 import {
   CapabilityInstallNotice,
   NumberInput,
+  SettingsInput,
   RestartSettingsFooter,
   SettingsGroup,
   SettingsRow,
@@ -15,7 +16,6 @@ import {
   StatusPill,
 } from "@/components/settings/shared/SettingsControls";
 import { ToggleButton } from "@/components/ui/toggle-button";
-import { Input } from "@/components/ui/input";
 import type {
   NanobotFeatureInfo,
   SettingsPayload,
@@ -177,7 +177,7 @@ export function WebSettings({
               title={t("settings.byok.apiKey")}
               description={t("settings.byok.webSearch.apiKeyHelp")}
             >
-              <ApiKeyField className="w-full" value={form.apiKey ?? ""} visible={keyVisible}
+              <ApiKeyField aria-label={t("settings.byok.apiKey")} className="w-full" value={form.apiKey ?? ""} visible={keyVisible}
                 hint={hasExistingSecret ? settings.web_search.api_key_hint : undefined}
                 onChange={(apiKey) => onChangeForm((prev) => ({ ...prev, apiKey }))}
                 onToggle={onToggleKey} onEdit={hasExistingSecret && !keyEditing ? onToggleKeyEditing : undefined} />
@@ -189,7 +189,7 @@ export function WebSettings({
               title={t("settings.byok.webSearch.baseUrl")}
               description={t("settings.byok.webSearch.baseUrlHelp")}
             >
-              <Input
+              <SettingsInput
                 value={form.baseUrl ?? ""}
                 onChange={(event) =>
                   onChangeForm((prev) => ({ ...prev, baseUrl: event.target.value }))
@@ -243,7 +243,7 @@ export function WebSettings({
               missingCredential
                 ? t("settings.byok.webSearch.missingCredential")
                 : error || (!embedded && requiresRestartPending && !dirty
-                  ? tx("settings.status.savedRestartApply", "Saved. Restart to apply changes.")
+                  ? tx("settings.status.savedRestartApply", "Changes take effect after restart")
                   : jinaReaderDirty
                     ? tx("settings.status.restartAfterSaving", "Save changes, then restart nanobot to apply them.")
                     : dirty

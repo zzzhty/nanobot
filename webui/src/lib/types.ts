@@ -113,6 +113,13 @@ export interface RetryStatus extends WireRetryStatus {
   next_retry_at?: number;
   turn_id?: string;
 }
+export interface TriggerCommandResultInfo {
+  id: string;
+  name: string;
+  command: string;
+}
+
+
 export interface UIMessage {
   id: string;
   role: Role;
@@ -730,6 +737,7 @@ export interface ProviderModelsPayload {
     | "available"
     | "unsupported"
     | "not_configured"
+    | "auth_error"
     | "missing_api_base"
     | "error";
   catalog_kind:
@@ -746,6 +754,27 @@ export interface ProviderModelsPayload {
   model_count: number;
   message?: string | null;
   fetched_at?: number;
+}
+
+export interface ProviderConnectionTestRequest {
+  provider: string;
+  apiKey?: string;
+  apiBase?: string;
+  use_proxy?: boolean;
+}
+
+export interface ProviderConnectionTestPayload {
+  provider: string;
+  status:
+    | "ok"
+    | "auth_error"
+    | "not_configured"
+    | "missing_api_base"
+    | "unsupported"
+    | "error";
+  ok: boolean;
+  model_count: number;
+  message?: string | null;
 }
 
 export interface ProviderOAuthAuthorizationRequired {
@@ -1180,6 +1209,7 @@ export interface NanobotFeatureInfo {
   instances?: NanobotChannelInstanceInfo[];
     installed: boolean;
     requires_dependencies?: boolean;
+    dependencies?: string[];
     ready: boolean;
   status: "enabled" | "missing_dependency" | "not_enabled" | string;
   install_supported: boolean;
@@ -1337,6 +1367,7 @@ export interface McpPresetInfo {
   connection_summary: string;
   tool_count?: number;
   tool_names?: string[];
+  tool_descriptions?: Record<string, string>;
   checked_at?: string | null;
   error?: string | null;
   enabled_tools?: string[];
@@ -1397,6 +1428,7 @@ export interface McpPresetsPayload extends Partial<RestartState> {
     verification_failed?: string[];
     tool_count?: number;
     tool_names?: string[];
+    tool_descriptions?: Record<string, string>;
     checked_at?: string | null;
     error?: string | null;
   };
@@ -1595,7 +1627,7 @@ export type InboundEvent =
       chat_id: string;
       text: string;
       side_channel?: true;
-      command_result?: { command: "/model"; switched_preset: string };
+      command_result?: { command: "/model"; switched_preset: string } | { command: "/trigger"; trigger: TriggerCommandResultInfo };
       render_as?: "text";
       reply_to?: string;
       media?: string[];
