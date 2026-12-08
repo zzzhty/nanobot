@@ -1068,22 +1068,31 @@ function ThreadShellContent({
       activeViewportTurnByChatIdRef.current.set(chatId, submitted.turnId);
       setSubmittedViewportTurn({ chatId, turnId: submitted.turnId });
     }
+    const handFirstDraftToTopic = (message: string) => {
+      // Topic creation already unmounted the landing composer. A failed first
+      // send must hand its draft to that topic, not strand it on /new.
+      if (!pending.draft) return;
+      const targetKey = `websocket:${chatId}`;
+      const current = draftStore?.get(targetKey, !temporary);
+      if (current?.text || current?.attachments.length
+        || current?.sessionMentions.length || current?.quotedContext) return;
+      draftStore?.set(targetKey, pending.draft, !temporary);
+      if (draftStore?.get(pending.draftKey) === pending.draft) draftStore.delete(pending.draftKey);
+      setRestoredFirstDraft((previous) => ({
+        chatId, revision: (previous?.revision ?? 0) + 1, error: message,
+      }));
+    };
     if (submitted?.delivery) {
-      void submitted.delivery.then(() => pending.finish?.(true), (error: unknown) => {
-        // Topic creation already unmounted the landing composer. A rejected
-        // local reference must hand its draft to that topic, not strand it on /new.
+      void Promise.resolve(submitted.delivery).then((accepted) => {
+        if (accepted === false) {
+          handFirstDraftToTopic("");
+          pending.finish?.(false);
+          return;
+        }
+        pending.finish?.(true);
+      }, (error: unknown) => {
         if (pending.draft && pending.images?.some((image) => image.media.path !== undefined)) {
-          const targetKey = `websocket:${chatId}`;
-          const current = draftStore?.get(targetKey, !temporary);
-          if (!current?.text && !current?.attachments.length
-            && !current?.sessionMentions.length && !current?.quotedContext) {
-            draftStore?.set(targetKey, pending.draft, !temporary);
-            if (draftStore?.get(pending.draftKey) === pending.draft) draftStore.delete(pending.draftKey);
-            setRestoredFirstDraft((previous) => ({
-              chatId, revision: (previous?.revision ?? 0) + 1,
-              error: error instanceof Error ? error.message : String(error),
-            }));
-          }
+          handFirstDraftToTopic(error instanceof Error ? error.message : String(error));
         }
         pending.finish?.(false);
       });
@@ -1197,7 +1206,9 @@ function ThreadShellContent({
         activeViewportTurnByChatIdRef.current.set(chatId, submitted.turnId);
         setSubmittedViewportTurn({ chatId, turnId: submitted.turnId });
       }
-      return submitted?.delivery ? submitted.delivery.then(() => true) : submitted !== null;
+      return submitted?.delivery
+        ? Promise.resolve(submitted.delivery).then((accepted) => accepted !== false)
+        : submitted !== null;
     },
     [chatId, client, send, t, withWorkspaceScope],
   );

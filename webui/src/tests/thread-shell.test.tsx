@@ -4804,6 +4804,7 @@ describe("ThreadShell", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     expect(client.sendMessage).not.toHaveBeenCalled();
     expect(await screen.findByText("Trigger name already exists.")).toBeVisible();
+    expect(screen.getByLabelText("Message input")).toHaveValue("/TRIGGER@bot\tDeploy check");
   });
 
 });
