@@ -8,7 +8,7 @@ import type { WorkspaceScopePayload } from "@/lib/types";
 export async function createLocalTrigger(client: NanobotClient, chatId: string, content: string,
   options: { workspaceScope?: WorkspaceScopePayload | null; intent?: "create_automation" },
   notify: ReturnType<typeof useToast>,
-) {
+): Promise<boolean> {
   const { t } = i18n;
   try {
     if (client.status !== "open") throw new Error(t("connection.closed"));
@@ -21,7 +21,9 @@ export async function createLocalTrigger(client: NanobotClient, chatId: string, 
     };
     notify?.({ message: t("toast.triggerCreated", { name: trigger.name }), tone: "success",
       action: { label: t("common.copyCommand"), run: () => void copy() } });
+    return true;
   } catch (error) {
     notify?.({ message: error instanceof Error ? error.message : t("message.agentActivity.commandFailed"), tone: "error" });
+    return false;
   }
 }

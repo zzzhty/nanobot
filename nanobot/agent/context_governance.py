@@ -53,6 +53,7 @@ from nanobot.session.summary import (
 from nanobot.utils.cancellation import shield_and_drain
 from nanobot.utils.helpers import (
     estimate_prompt_tokens_chain,
+    image_placeholder_text,
     maybe_persist_tool_result,
     message_content_blocks,
 )
@@ -394,6 +395,16 @@ class ContextGovernor:
         # The caller can stop immediately; its worker holds the slot until it exits.
         return await asyncio.shield(future)
 
+    async def accept_request(
+        self, state: ModelRequestState, model_messages: list[dict[str, Any]],
+        *, raw_boundary: int, retire_tool_images: bool,
+    ) -> None:
+        """Advance accepted history on the loop after copying its payload."""
+        accepted = await self.prepare_in_background(
+            self._accepted_history, model_messages, retire_tool_images=retire_tool_images,
+        )
+        state.compaction.accept_request(accepted, raw_boundary=raw_boundary)
+
     @staticmethod
     def _merge_message_content(left: Any, right: Any) -> str | list[dict[str, Any]]:
         if isinstance(left, str) and isinstance(right, str):
@@ -472,6 +483,21 @@ class ContextGovernor:
         updated = self.drop_orphan_tool_results(updated)
         updated = self.backfill_missing_tool_results(updated)
         return self.apply_tool_result_budget(config, updated)
+
+    @staticmethod
+    def _accepted_history(
+        messages: list[dict[str, Any]], *, retire_tool_images: bool,
+    ) -> list[dict[str, Any]]:
+        """Keep accepted tool images as paths; unsent tool batches stay intact."""
+        if not retire_tool_images:
+            return deepcopy(messages)
+        accepted: list[dict[str, Any]] = []
+        for message in messages:
+            if message.get("role") == "tool" and _message_has_inline_image(message):
+                accepted.append({**message, "content": _tool_image_placeholders(message["content"])})
+            else:
+                accepted.append(message)
+        return deepcopy(accepted)
 
     def ensure_request_fits(
         self,
@@ -1135,3 +1161,44 @@ class ContextGovernor:
                     updated = [dict(m) for m in messages]
                 updated[idx]["content"] = normalized
         return updated
+
+
+def _message_has_inline_image(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(_is_inline_image_block(block) for block in cast(list[object], content))
+
+
+def _is_inline_image_block(block: object) -> bool:
+    if not isinstance(block, dict):
+        return False
+    data = cast(dict[str, Any], block)
+    image_url = data.get("image_url")
+    if not isinstance(image_url, dict):
+        return False
+    url = cast(dict[str, object], image_url).get("url")
+    return (
+        data.get("type") == "image_url"
+        and isinstance(url, str)
+        and url.startswith("data:image/")
+    )
+
+
+def _tool_image_placeholders(content: object) -> list[object]:
+    blocks = cast(list[object], content) if isinstance(content, list) else []
+    replaced: list[object] = []
+    for block in blocks:
+        if not _is_inline_image_block(block):
+            replaced.append(block)
+            continue
+        data = cast(dict[str, Any], block)
+        meta = data.get("_meta")
+        path = cast(dict[str, object], meta).get("path") if isinstance(meta, dict) else None
+        reference = {
+            "type": "text",
+            "text": image_placeholder_text(path if isinstance(path, str) and path else None),
+        }
+        if not replaced or replaced[-1] != reference:
+            replaced.append(reference)
+    return replaced or [{"type": "text", "text": "[image]"}]

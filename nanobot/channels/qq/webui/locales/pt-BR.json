@@ -19,6 +19,16 @@
         "label": "Usuários permitidos",
         "placeholder": "Open IDs separados por vírgulas"
       },
+      "groupAllowFrom": {
+        "label": "Grupos permitidos",
+        "placeholder": "Open ID do grupo, ou * para grupos já vistos"
+      },
+      "requireMention": { "label": "Responder só quando mencionado" },
+      "httpTimeout": { "label": "Tempo limite HTTP (s)" },
+      "slowAckSeconds": { "label": "Atraso do recibo lento (s)" },
+      "slowAckTexts": { "label": "Textos do recibo lento" },
+      "senderNames": { "label": "Nomes dos membros" },
+      "botOpenid": { "label": "OpenID do bot" },
       "msgFormat": {
         "label": "Formato das mensagens",
         "choices": {

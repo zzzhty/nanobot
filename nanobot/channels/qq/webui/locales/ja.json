@@ -19,6 +19,16 @@
         "label": "許可ユーザー",
         "placeholder": "Open ID（カンマ区切り）"
       },
+      "groupAllowFrom": {
+        "label": "許可するグループ",
+        "placeholder": "グループ Open ID。* は既に見たグループ"
+      },
+      "requireMention": { "label": "メンション時のみ返信" },
+      "httpTimeout": { "label": "HTTP タイムアウト（秒）" },
+      "slowAckSeconds": { "label": "遅い受領までの秒数" },
+      "slowAckTexts": { "label": "遅い受領の文面" },
+      "senderNames": { "label": "メンバー表示名" },
+      "botOpenid": { "label": "ボット OpenID" },
       "msgFormat": {
         "label": "メッセージ形式",
         "choices": {

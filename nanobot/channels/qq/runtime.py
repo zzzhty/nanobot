@@ -43,6 +43,12 @@ from nanobot.bus.events import OutboundMessage
 from nanobot.bus.outbound_events import ContextCompactionEvent
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.base import BaseChannel
+from nanobot.channels.qq.group_events import (
+    GroupEventDecision,
+    consume_plain_group_message,
+    install_group_message_parser,
+    install_unknown_event_logger,
+)
 from nanobot.config_base import Base
 from nanobot.execution.http import RedirectLimitError, open_redirected_get
 from nanobot.security.network import (
@@ -122,6 +128,39 @@ def _is_network_error(exc: BaseException) -> bool:
     )
 
 
+def _msgid_expired(exc: BaseException) -> bool:
+    text = str(exc)
+    if "40034031" in text:
+        return True
+    lowered = text.lower()
+    return "过期" in text or "expired" in lowered
+
+
+_QQ_CODE_RE = re.compile(r"(?:\"code\"|'code'|\bcode)\s*[:=]\s*(\d+)", re.IGNORECASE)
+_QQ_BARE_CODE_RE = re.compile(r"\b(\d{5,8})\b")
+
+
+def _qq_error_code(exc: BaseException) -> str:
+    """Return a numeric QQ error code without the exception text or URL."""
+    for name in ("code", "error_code", "retcode"):
+        value = getattr(exc, name, None)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, str) and value.isdigit():
+            return value
+    text = str(exc)
+    match = _QQ_CODE_RE.search(text)
+    if match:
+        return match.group(1)
+    match = _QQ_BARE_CODE_RE.search(text)
+    return match.group(1) if match else ""
+
+
+_EMPTY_MENTION = "[有人只 @ 了你，没有写其他文字]"
+
+
 def _make_bot_class(channel: QQChannel) -> type[Any]:
     botpy_sdk = cast(Any, botpy)
     intents = botpy_sdk.Intents(public_messages=True, direct_message=True)
@@ -131,7 +170,7 @@ def _make_bot_class(channel: QQChannel) -> type[Any]:
             # Disable botpy's file log — nanobot uses loguru; default "botpy.log" fails on read-only fs
             super().__init__(  # pyright: ignore[reportUnknownMemberType]
                 intents=intents,
-                timeout=120,  # File uploads use botpy's HTTP client, not the download session.
+                timeout=channel._http_timeout(),  # File uploads use botpy's client.
                 ext_handlers=False,
             )
             self._ws_backoff: dict[int, int] = {}
@@ -295,7 +334,18 @@ class QQConfig(Base):
     app_id: str = ""
     secret: str = ""
     allow_from: list[str] = Field(default_factory=list)
+    # Groups listed here are authorized as a chat. "*" allows groups this
+    # process has already seen, and does not allow direct messages.
+    group_allow_from: list[str] = Field(default_factory=list)
     msg_format: Literal["plain", "markdown"] = "plain"
+    require_mention: bool = True
+    http_timeout: float = 120
+    slow_ack_seconds: float = 0
+    slow_ack_texts: list[str] = Field(default_factory=list)
+    sender_names: dict[str, str] = Field(default_factory=dict)
+    # Member openid of this bot. Ambient transcripts label it with
+    # agents.defaults.botName. It is not an allowlist.
+    bot_openid: str = ""
     ack_message: str = "⏳ Processing..."
 
     # Optional: directory to save inbound attachments. If empty, use nanobot get_media_dir("qq").
@@ -335,6 +385,7 @@ class QQChannel(BaseChannel):
         self._processed_ids: deque[str] = deque(maxlen=1000)
         self._msg_seq: int = 1  # used to avoid QQ API dedup
         self._chat_type_cache: dict[str, str] = {}
+        self._known_group_ids: set[str] = set()
 
         _install_qq_payload_capture()
 
@@ -355,6 +406,95 @@ class QQChannel(BaseChannel):
         root.mkdir(parents=True, exist_ok=True)
         self.logger.info("media directory: {}", str(root))
         return root
+
+    def is_allowed(self, sender_id: str) -> bool:
+        """Allow a configured group id without treating that list as DM allowlist."""
+        groups = self._group_allow_tokens()
+        if sender_id in groups:
+            return True
+        if "*" in groups and sender_id in self._known_group_ids:
+            return True
+        return super().is_allowed(sender_id)
+
+    def _group_allow_tokens(self) -> list[str]:
+        raw = self.config.group_allow_from
+        return [str(item).strip() for item in raw if str(item).strip()]
+
+    def _group_authorizes(self, chat_id: str) -> bool:
+        groups = self._group_allow_tokens()
+        return chat_id in groups or "*" in groups
+
+    def _http_timeout(self) -> float:
+        raw = os.environ.get("QQ_HTTP_TIMEOUT")
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                value = 0
+            if value > 0:
+                return value
+        return self.config.http_timeout if self.config.http_timeout > 0 else 120.0
+
+    def _mention_required(self) -> bool:
+        raw = os.environ.get("QQ_GROUP_REQUIRE_MENTION")
+        if raw is None:
+            return self.config.require_mention
+        return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+    def _slow_ack_metadata(self) -> dict[str, Any]:
+        seconds = self.config.slow_ack_seconds
+        raw_seconds = os.environ.get("QQ_SLOW_ACK_SECONDS")
+        if raw_seconds:
+            try:
+                seconds = float(raw_seconds)
+            except ValueError:
+                seconds = 0
+        texts = [text.strip() for text in self.config.slow_ack_texts if text.strip()]
+        raw_texts = os.environ.get("QQ_SLOW_ACK_TEXTS")
+        if raw_texts:
+            texts = [part.strip() for part in re.split(r"[|,]", raw_texts) if part.strip()]
+        if seconds <= 0 or not texts:
+            return {}
+        return {"slow_ack_seconds": seconds, "slow_ack_texts": texts}
+
+    def _context_enabled_for(self, chat_id: str) -> bool:
+        groups = self._group_allow_tokens()
+        if not groups:
+            return False
+        return "*" in groups or chat_id in groups
+
+    def _remember_seen_group(self, decision: GroupEventDecision) -> None:
+        """Let ``*`` learn a group from an unmentioned message. Does not archive."""
+        if decision.dispatch or not decision.chat_id or not self._context_enabled_for(decision.chat_id):
+            return
+        self._known_group_ids.add(decision.chat_id)
+
+    def _prepend_group_context(self, chat_id: str, message_id: str, content: str) -> str:
+        if content.startswith("/"):
+            return content
+        try:
+            from nanobot.channels.qq import ambient
+
+            block = ambient.context_block(
+                chat_id=chat_id,
+                exclude_msg_id=message_id,
+            )
+        except Exception:
+            self.logger.debug("QQ ambient context read failed")
+            return content
+        if not block:
+            return content
+        return f"{block}\n\n{content}"
+
+    def _outbound_target(self, chat_id: str) -> tuple[str, bool]:
+        bare = chat_id.removeprefix("qq:") if chat_id.startswith("qq:") else chat_id
+        cached = self._chat_type_cache.get(bare)
+        if cached == "group":
+            return bare, True
+        if cached == "c2c":
+            return bare, False
+        groups = [item for item in self._group_allow_tokens() if item != "*"]
+        return bare, bare in groups
 
     async def login(self, force: bool = False) -> bool:
         """Scan a QQ Bot QR code and save the AppID/secret it returns."""
@@ -381,6 +521,12 @@ class QQChannel(BaseChannel):
 
         self._running = True
         self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120))
+        if QQ_AVAILABLE:
+            install_group_message_parser(
+                self._remember_seen_group,
+                require_mention=self._mention_required,
+            )
+            install_unknown_event_logger()
 
         self._client = _make_bot_class(self)()
         self.logger.info("bot started (C2C & Group supported)")
@@ -430,47 +576,55 @@ class QQChannel(BaseChannel):
         ):
             return
 
+        chat_id, is_group = self._outbound_target(msg.chat_id)
+        raw_id = msg.metadata.get("message_id")
+        msg_id = raw_id if isinstance(raw_id, str) and raw_id else None
         try:
-            if not self._client:
-                raise ChannelNotReadyError("QQ client not initialized")
+            await self._deliver(chat_id, is_group, msg_id, msg)
+        except Exception as exc:
+            if msg_id and _msgid_expired(exc):
+                self.logger.info("QQ reply window expired; retrying without message id")
+                await self._deliver(chat_id, is_group, None, msg)
+                return
+            raise
 
-            msg_id = msg.metadata.get("message_id")
-            chat_type = self._chat_type_cache.get(msg.chat_id, "c2c")
-            is_group = chat_type == "group"
+    async def _deliver(
+        self,
+        chat_id: str,
+        is_group: bool,
+        msg_id: str | None,
+        msg: OutboundMessage,
+    ) -> None:
+        if not self._client:
+            raise ChannelNotReadyError("QQ client not initialized")
 
-            for media_ref in msg.media or []:
-                ok = await self._send_media(
-                    chat_id=msg.chat_id,
-                    media_ref=media_ref,
-                    msg_id=msg_id,
-                    is_group=is_group,
+        for media_ref in msg.media or []:
+            ok = await self._send_media(
+                chat_id=chat_id,
+                media_ref=media_ref,
+                msg_id=msg_id,
+                is_group=is_group,
+            )
+            if not ok:
+                filename = (
+                    os.path.basename(urlparse(media_ref).path)
+                    or os.path.basename(media_ref)
+                    or "file"
                 )
-                if not ok:
-                    filename = (
-                        os.path.basename(urlparse(media_ref).path)
-                        or os.path.basename(media_ref)
-                        or "file"
-                    )
-                    await self._send_text_only(
-                        chat_id=msg.chat_id,
-                        is_group=is_group,
-                        msg_id=msg_id,
-                        content=f"[Attachment send failed: {filename}]",
-                    )
-
-            if msg.content and msg.content.strip():
                 await self._send_text_only(
-                    chat_id=msg.chat_id,
+                    chat_id=chat_id,
                     is_group=is_group,
                     msg_id=msg_id,
-                    content=msg.content.strip(),
+                    content=f"[Attachment send failed: {filename}]",
                 )
-        except (aiohttp.ClientError, OSError):
-            # Network / transport errors — propagate so ChannelManager can retry
-            raise
-        except Exception:
-            self.logger.exception("Error sending message to chat_id={}", msg.chat_id)
-            raise
+
+        if msg.content and msg.content.strip():
+            await self._send_text_only(
+                chat_id=chat_id,
+                is_group=is_group,
+                msg_id=msg_id,
+                content=msg.content.strip(),
+            )
 
     async def _send_text_only(
         self,
@@ -494,10 +648,30 @@ class QQChannel(BaseChannel):
         else:
             payload["content"] = content
 
-        if is_group:
-            await self._client.api.post_group_message(group_openid=chat_id, **payload)
-        else:
-            await self._client.api.post_c2c_message(openid=chat_id, **payload)
+        route = "group" if is_group else "c2c"
+        try:
+            if is_group:
+                await self._client.api.post_group_message(group_openid=chat_id, **payload)
+            else:
+                await self._client.api.post_c2c_message(openid=chat_id, **payload)
+        except Exception as exc:
+            self.logger.warning(
+                "QQ send failed route={} target={} msgid={} length={} error={} code={}",
+                route,
+                chat_id,
+                msg_id or "",
+                len(content or ""),
+                type(exc).__name__,
+                _qq_error_code(exc),
+            )
+            raise
+        self.logger.info(
+            "QQ send ok route={} target={} msgid={} length={}",
+            route,
+            chat_id,
+            msg_id or "",
+            len(content or ""),
+        )
 
     async def _send_media(
         self,
@@ -546,15 +720,35 @@ class QQChannel(BaseChannel):
                     media=media_obj,
                 )
 
-            self.logger.info("media sent: {}", filename)
+            self.logger.info(
+                "QQ send ok route={} target={} msgid={} length={}",
+                "group" if is_group else "c2c",
+                chat_id,
+                msg_id or "",
+                0,
+            )
             return True
-        except (aiohttp.ClientError, OSError) as e:
-            # Network / transport errors — propagate for retry by caller
-            self.logger.warning("send media network error filename={} err={}", filename, e)
+        except (aiohttp.ClientError, OSError) as exc:
+            self.logger.warning(
+                "QQ send failed route={} target={} msgid={} length={} error={} code={}",
+                "group" if is_group else "c2c",
+                chat_id,
+                msg_id or "",
+                0,
+                type(exc).__name__,
+                _qq_error_code(exc),
+            )
             raise
-        except Exception:
-            # API-level or other non-network errors — return False so send() can fallback
-            self.logger.exception("send media failed filename={}", filename)
+        except Exception as exc:
+            self.logger.warning(
+                "QQ send failed route={} target={} msgid={} length={} error={} code={}",
+                "group" if is_group else "c2c",
+                chat_id,
+                msg_id or "",
+                0,
+                type(exc).__name__,
+                _qq_error_code(exc),
+            )
             return False
 
     async def _read_media_bytes(self, media_ref: str) -> tuple[bytes | None, str | None]:
@@ -698,18 +892,28 @@ class QQChannel(BaseChannel):
                 return
             self._processed_ids.append(message_id)
             self._chat_type_cache[chat_id] = chat_type
+            if is_group:
+                self._known_group_ids.add(chat_id)
 
             # Early permission check — avoid attachment downloads and ack side effects
             # for unauthorized users. C2C messages can receive pairing codes;
-            # group messages remain silently ignored.
-            if not self.is_allowed(user_id):
-                if not is_group:
-                    await self._handle_message(
-                        sender_id=user_id,
-                        chat_id=chat_id,
-                        content="",
-                        is_dm=True,
-                    )
+            # group messages remain silently ignored. A listed group authorizes
+            # the chat itself; a sender allowlist keeps the previous behavior.
+            authorization_id: str | None = None
+            if is_group:
+                group_ok = self._group_authorizes(chat_id)
+                user_ok = BaseChannel.is_allowed(self, user_id)
+                if not group_ok and not user_ok:
+                    return
+                if group_ok and not user_ok:
+                    authorization_id = chat_id
+            elif not self.is_allowed(user_id):
+                await self._handle_message(
+                    sender_id=user_id,
+                    chat_id=chat_id,
+                    content="",
+                    is_dm=True,
+                )
                 return
 
             # Resolve the quote before attachment downloads let newer messages
@@ -736,8 +940,17 @@ class QQChannel(BaseChannel):
                     f"{content}\n\n{file_block}".strip() if content else f"{tag}\n{file_block}"
                 )
 
+            if is_group and not content and not media_paths:
+                if consume_plain_group_message(message_id):
+                    return
+                content = _EMPTY_MENTION
+
             if not content and not media_paths:
                 return
+
+            raw_content = content
+            if is_group:
+                content = self._prepend_group_context(chat_id, message_id, content)
 
             if self.config.ack_message:
                 try:
@@ -748,18 +961,24 @@ class QQChannel(BaseChannel):
                         content=self.config.ack_message,
                     )
                 except Exception:
-                    self.logger.debug("ack message failed for chat_id={}", chat_id)
+                    self.logger.debug("ack message failed")
 
+            metadata: dict[str, Any] = {
+                "message_id": message_id,
+                "attachments": att_meta,
+                "chat_type": chat_type,
+                "raw_content": raw_content,
+            }
+            if is_group:
+                metadata.update(self._slow_ack_metadata())
             await self._handle_message(
                 sender_id=user_id,
                 chat_id=chat_id,
                 content=content,
                 media=media_paths if media_paths else None,
-                metadata={
-                    "message_id": message_id,
-                    "attachments": att_meta,
-                },
+                metadata=metadata,
                 is_dm=not is_group,
+                authorization_id=authorization_id,
             )
         except Exception:
             self.logger.exception(

@@ -19,6 +19,16 @@
         "label": "Allowed users",
         "placeholder": "Open IDs, comma separated"
       },
+      "groupAllowFrom": {
+        "label": "Allowed groups",
+        "placeholder": "Group open IDs, or * for groups the bot has seen"
+      },
+      "requireMention": { "label": "Reply only when mentioned" },
+      "httpTimeout": { "label": "HTTP timeout (seconds)" },
+      "slowAckSeconds": { "label": "Slow receipt delay (seconds)" },
+      "slowAckTexts": { "label": "Slow receipt texts" },
+      "senderNames": { "label": "Member display names" },
+      "botOpenid": { "label": "Bot OpenID" },
       "msgFormat": {
         "label": "Message format",
         "choices": {

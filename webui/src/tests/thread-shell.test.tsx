@@ -4940,6 +4940,27 @@ describe("ThreadShell", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     expect(client.sendMessage).not.toHaveBeenCalled();
     expect(await screen.findByText("Trigger name already exists.")).toBeVisible();
+    expect(screen.getByLabelText("Message input")).toHaveValue("/TRIGGER@bot\tDeploy check");
+  });
+
+  it("moves a rejected first trigger draft to its newly created chat", async () => {
+    const client = makeClient();
+    client.sendSystemCommand.mockResolvedValueOnce({ text: "Trigger name already exists." });
+    const store = new ComposerDraftStore();
+    const onCreateChat = vi.fn().mockResolvedValue("trigger-draft");
+    const shell = (id: string | null) => wrap(client, <ThreadShell
+      session={id ? session(id) : null} title="Trigger draft" draftStore={store}
+      onToggleSidebar={() => {}} onCreateChat={onCreateChat} />);
+    const view = render(shell(null), { wrapper: ToastProvider });
+    fireEvent.change(screen.getByLabelText("Message input"), { target: { value: "/trigger Deploy check" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(onCreateChat).toHaveBeenCalledOnce());
+    view.rerender(shell("trigger-draft"));
+
+    expect(await screen.findByText("Trigger name already exists.")).toBeVisible();
+    expect(screen.getByLabelText("Message input")).toHaveValue("/trigger Deploy check");
+    expect(store.get("new:chat")).toBeUndefined();
+    expect(client.sendMessage).not.toHaveBeenCalled();
   });
 
   it("does not re-render ThreadComposer or PromptRail across 40 consecutive assistant streaming delta flushes", async () => {

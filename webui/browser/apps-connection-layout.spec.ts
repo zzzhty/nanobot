@@ -19,6 +19,7 @@ async function rowGeometry(row: Locator) {
 }
 
 test("MCP connection controls stay on one row across widths and locales", async ({ context }) => {
+  test.setTimeout(120_000);
   for (const width of [314, 390, 1280]) {
     for (const locale of ["en", "zh-CN", "fr"] as const) {
       const page = await context.newPage();

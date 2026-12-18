@@ -15,6 +15,8 @@ from typing import Any, cast
 from loguru import logger
 from PIL import Image, ImageOps
 
+from nanobot.utils.helpers import image_placeholder_text
+
 # A soft transport target, including base64 expansion, rather than an API size limit.
 INLINE_IMAGE_BYTE_BUDGET = 1_000_000
 _SMALL_IMAGE_BYTES = 64_000
@@ -22,6 +24,7 @@ _SMALL_IMAGE_BYTES = 64_000
 
 @dataclass(frozen=True)
 class _InlineImage:
+    block: dict[str, Any]
     container: dict[str, Any]
     key: str
     detail: object
@@ -53,7 +56,7 @@ def _inline_images(body: dict[str, Any]) -> Iterator[_InlineImage]:
                 isinstance(url, str)
                 and url.startswith("data:image/") and ";base64," in url
             ):
-                yield _InlineImage(container, key, container.get("detail"))
+                yield _InlineImage(block, container, key, container.get("detail"))
 
 
 _EncodeKey = tuple[bytes, str, tuple[int, int], int]
@@ -133,7 +136,7 @@ async def prepare_inline_images(body: dict[str, Any]) -> dict[str, Any]:
     total_bytes = sum(len(image.url) for image in _inline_images(body))
     if total_bytes <= INLINE_IMAGE_BYTE_BUDGET:
         return body
-    return await asyncio.to_thread(_prepare_copies, body, total_bytes)
+    return await asyncio.to_thread(_prepare_copies, body, total_bytes, INLINE_IMAGE_BYTE_BUDGET)
 
 
 async def prepare_message_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -142,7 +145,7 @@ async def prepare_message_images(messages: list[dict[str, Any]]) -> list[dict[st
     return cast(list[dict[str, Any]], prepared["messages"])
 
 
-def _prepare_copies(body: dict[str, Any], total_bytes: int) -> dict[str, Any]:
+def _prepare_copies(body: dict[str, Any], total_bytes: int, budget: int) -> dict[str, Any]:
     prepared = deepcopy(body)
     blocks = list(_inline_images(prepared))
     copies: list[_ImageCopy] = []
@@ -176,15 +179,25 @@ def _prepare_copies(body: dict[str, Any], total_bytes: int) -> dict[str, Any]:
                 before_bytes = len(image.target.url)
                 image.encode(quality, scale)
                 sent_bytes += len(image.target.url) - before_bytes
-                if sent_bytes <= INLINE_IMAGE_BYTE_BUDGET:
+                if sent_bytes <= budget:
                     break
-            if sent_bytes <= INLINE_IMAGE_BYTE_BUDGET:
+            if sent_bytes <= budget:
                 break
+        # The budget is a soft target, but an over-budget request is what stalled
+        # turns that kept re-reading screenshots. Drop whole images, largest first,
+        # until the request fits. Leave a path when the tool result recorded one.
+        if sent_bytes > budget:
+            for image in copies:
+                if sent_bytes <= budget:
+                    break
+                sent_bytes -= len(image.target.url)
+                _replace_with_placeholder(image.target)
+                image.sent_bytes = 0
         logger.info(
             "Inline images prepared: count={} encoded_bytes_before={} "
             "encoded_bytes_after={} budget={} budget_met={} images={}",
-            len(blocks), total_bytes, sent_bytes, INLINE_IMAGE_BYTE_BUDGET,
-            sent_bytes <= INLINE_IMAGE_BYTE_BUDGET,
+            len(blocks), total_bytes, sent_bytes, budget,
+            sent_bytes <= budget,
             [{
                 "before_size": image.source.size, "after_size": image.sent_size,
                 "before_bytes": image.original_bytes, "after_bytes": image.sent_bytes,
@@ -194,3 +207,19 @@ def _prepare_copies(body: dict[str, Any], total_bytes: int) -> dict[str, Any]:
     finally:
         for image in copies:
             image.source.close()
+
+
+def _replace_with_placeholder(image: _InlineImage) -> None:
+    """Replace an oversized image using the owning protocol's text format."""
+    block = image.block
+    text_type = "input_text" if block.get("type") == "input_image" else "text"
+    path = ""
+    meta = block.get("_meta")
+    if isinstance(meta, dict):
+        raw_path = cast(dict[str, Any], meta).get("path")
+        if isinstance(raw_path, str):
+            path = raw_path
+    text = image_placeholder_text(path or None, empty="[image omitted: transport budget]")
+    block.clear()
+    block["type"] = text_type
+    block["text"] = text

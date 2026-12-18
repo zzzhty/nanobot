@@ -19,6 +19,16 @@
         "label": "משתמשים מורשים",
         "placeholder": "מזהי Open ID בהפרדה בפסיקים"
       },
+      "groupAllowFrom": {
+        "label": "קבוצות מורשות",
+        "placeholder": "מזהי Open ID של קבוצות, או * לקבוצות שהבוט כבר ראה"
+      },
+      "requireMention": { "label": "להשיב רק כשמזכירים" },
+      "httpTimeout": { "label": "פסק זמן ל־HTTP (שניות)" },
+      "slowAckSeconds": { "label": "השהיית אישור קבלה איטי (שניות)" },
+      "slowAckTexts": { "label": "טקסטים לאישור קבלה איטי" },
+      "senderNames": { "label": "שמות תצוגה של חברים" },
+      "botOpenid": { "label": "OpenID של הבוט" },
       "msgFormat": {
         "label": "פורמט הודעה",
         "choices": {

@@ -83,7 +83,9 @@ async def test_message_tool_metadata_inheritance_and_media_delivery_flag() -> No
     tool, sent = _make_tool()
     with request_context(RequestContext(channel="slack", chat_id="C123", metadata=slack_meta)):
         await tool.execute(content="channel reply", channel="slack", chat_id="C999")
-    assert sent[0].metadata == {}
+
+    assert sent[0].metadata == {"_record_channel_delivery": True}
+    assert "slack" not in sent[0].metadata
 
 
 @pytest.mark.asyncio

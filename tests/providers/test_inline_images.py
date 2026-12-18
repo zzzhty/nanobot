@@ -10,11 +10,13 @@ import pytest
 from aiohttp import web
 from PIL import Image
 
+from nanobot.providers import images as image_prep
 from nanobot.providers.anthropic_provider import AnthropicProvider
 from nanobot.providers.azure_openai_provider import AzureOpenAIProvider
 from nanobot.providers.base import ProviderCallContext
 from nanobot.providers.bedrock_provider import BedrockProvider
 from nanobot.providers.github_copilot_provider import GitHubCopilotProvider
+from nanobot.providers.images import prepare_inline_images
 from nanobot.providers.openai_compat_provider import OpenAICompatProvider
 from nanobot.providers.registry import ModelAPICapabilities, find_by_name
 from nanobot.providers.xai_grok_provider import XAIGrokProvider
@@ -276,6 +278,50 @@ async def test_model_metadata_does_not_override_preset_image_policy(image_peer, 
         assert "Read these images." in json.dumps(requests[0][1])
     finally:
         await provider.aclose()
+
+
+def _png(width: int, height: int, color: tuple[int, int, int, int]) -> str:
+    raw = io.BytesIO()
+    Image.new("RGBA", (width, height), color).save(raw, "PNG", compress_level=0)
+    return f"data:image/png;base64,{base64.b64encode(raw.getvalue()).decode()}"
+
+
+async def test_over_budget_images_become_path_placeholders(monkeypatch):
+    monkeypatch.setattr(image_prep, "INLINE_IMAGE_BYTE_BUDGET", 8_000)
+    body = {"messages": [{"role": "tool", "content": [
+        {"type": "image_url", "image_url": {"url": _png(400, 400, (1, 2, 3, 255))},
+         "_meta": {"path": "/plans/big.png"}},
+        {"type": "text", "text": "(Image file: /plans/big.png)"},
+        {"type": "image_url", "image_url": {"url": _png(48, 48, (9, 9, 9, 255))},
+         "_meta": {"path": "/plans/small.png"}},
+    ]}]}
+    prepared = await prepare_inline_images(body)
+    content = prepared["messages"][0]["content"]
+    assert content[0] == {"type": "text", "text": "[image: /plans/big.png]"}
+    assert content[1]["text"] == "(Image file: /plans/big.png)"
+    assert content[2]["type"] == "image_url"
+    encoded = json.dumps(prepared)
+    assert encoded.count("data:image/") == 1
+    assert len(encoded) < 20_000
+
+
+
+@pytest.mark.parametrize("tool_output", [False, True])
+async def test_responses_over_budget_image_becomes_input_text(monkeypatch, tool_output):
+    monkeypatch.setattr(image_prep, "INLINE_IMAGE_BYTE_BUDGET", 100)
+    image = {"type": "input_image", "image_url": _png(400, 400, (1, 2, 3, 255))}
+    path = {"type": "input_text", "text": "(Image file: /archive/original.png)"}
+    blocks = [image, path] if tool_output else [image]
+    item = (
+        {"type": "function_call_output", "call_id": "call_1", "output": blocks}
+        if tool_output else {"role": "user", "content": blocks}
+    )
+    prepared = await prepare_inline_images({"input": [item]})
+    result = prepared["input"][0]["output" if tool_output else "content"]
+    assert result[0] == {"type": "input_text", "text": "[image omitted: transport budget]"}
+    if tool_output:
+        assert result[1] == path
+    assert blocks[0]["type"] == "input_image"
 
 
 async def test_tool_followup_reuses_encodes_and_new_image_rechecks_budget(image_blocks, monkeypatch):

@@ -1,3 +1,47 @@
+> [!WARNING]
+> **这是 [HKUDS/nanobot](https://github.com/HKUDS/nanobot) 的非官方 fork。** 下方英文正文保留上游说明，其中的安装命令安装的是官方版本，不包含本 fork 的改动。使用本 fork 请按下文安装，并在本仓库反馈本 fork 的问题。许可证与上游版权声明保持不变。
+
+## 本 fork
+
+本 fork 保留包名 `nanobot-ai`，当前包版本为 `0.5.1`。同步上游不是自动进行；包版本号相同也不代表行为相同。
+
+| 场景 | 本 fork 的行为 |
+| --- | --- |
+| QQ 群回复与授权 | 默认仅在被 @ 时回复。支持按群授权（`channels.qq.groupAllowFrom`），群与私聊的授权和出站路由规则不同。群事件解析器在进程内注册，不修改已安装的 QQ SDK。 |
+| QQ 群归档 | 已识别群的入站消息可写入旁路库，包括未 @ 和不在回复名单里的消息；**归档不等于授权回复**。默认保留 30 天，@ 回复最多注入最近 120 分钟的 40 条记录。 |
+| QQ 消息体验 | 支持会话模型预设、可选慢回执和最终答复去重。QQ 与 WebUI 的后续图片消息不并入当前回合。 |
+| QQ / WebUI 生图 | 持久队列默认关闭；开启后按会话处理。超时或断线如果无法确认结果，不会自动重试。可用 `/image-wait` 等待仍在运行的请求，用 `/image-retry` 明确发起新请求。 |
+
+授权边界、环境变量、附件处理和队列状态见[行为参考](docs/fork/behavior.md)。如果不希望保存群消息，请先核对归档边界，再接入真实群。
+
+### 安装本 fork
+
+从本 fork 的 `main` 安装。与官方同名包请使用不同的虚拟环境，避免相互覆盖。
+
+```bash
+git clone https://github.com/zzzhty/nanobot.git
+cd nanobot
+git checkout main
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+nanobot plugins enable qq
+```
+
+已知完整提交号时也可以：
+
+```bash
+python -m pip install "nanobot-ai @ git+https://github.com/zzzhty/nanobot.git@<commit>"
+```
+
+把 `<commit>` 换成本 fork 的完整提交号。QQ 频道依赖 `qq-botpy>=1.2.0,<2.0.0`，由 `nanobot plugins enable qq` 安装。本 fork 在当前 1.2.1 上验证过进程内群事件注册。
+
+### 部署与升级
+
+- [部署指南](docs/fork/cutover.md)：网关服务、旁路库检查与隔离升级演练。
+- [离线回归](docs/fork/behavior.md#升级与回归)：检查 QQ 群与私聊授权、出站路由、回复去重及生图队列。
+- 更新时安装本 fork 的提交，不叠加旧补丁，也不要从 PyPI 或 HKUDS 仓库覆盖本 fork。
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./images/readme-cover-dark.svg">
   <img alt="nanobot README cover" src="./images/readme-cover-light.svg">
@@ -50,6 +94,8 @@ A fast, self-hosted workspace for getting real work done with AI models—from y
 </p>
 
 ## Install
+
+> 本 fork 的安装方式在文首「安装本 fork」。本节命令安装的是 HKUDS 官方 nanobot，不包含上面的 QQ 与生图队列改动。
 
 Requires **Python 3.11+** and a [cloud provider, OAuth subscription, or local model server](./docs/providers.md). Packaged installs bundle both the WebUI and terminal UI—no frontend build step needed.
 

@@ -19,6 +19,16 @@
         "label": "Разрешённые пользователи",
         "placeholder": "Open ID через запятую"
       },
+      "groupAllowFrom": {
+        "label": "Разрешённые группы",
+        "placeholder": "Open ID групп или * для групп, которые бот уже видел"
+      },
+      "requireMention": { "label": "Отвечать только при упоминании" },
+      "httpTimeout": { "label": "Таймаут HTTP (секунды)" },
+      "slowAckSeconds": { "label": "Задержка медленного подтверждения (секунды)" },
+      "slowAckTexts": { "label": "Тексты медленного подтверждения" },
+      "senderNames": { "label": "Отображаемые имена участников" },
+      "botOpenid": { "label": "OpenID бота" },
       "msgFormat": {
         "label": "Формат сообщения",
         "choices": {

@@ -660,7 +660,11 @@ class AgentRunner:
             assert request_state.messages is not None
             messages_for_model = request_state.messages
             conversation_state.observe_response(response, messages)
-            compaction.accept_request(messages_for_model, raw_boundary=request_message_count)
+            await self.context_governor.accept_request(
+                request_state, messages_for_model,
+                raw_boundary=request_message_count,
+                retire_tool_images=response.finish_reason != "error",
+            )
             context.response = response
             context.tool_calls = list(response.tool_calls)
 

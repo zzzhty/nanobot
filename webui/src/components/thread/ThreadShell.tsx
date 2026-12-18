@@ -1166,22 +1166,49 @@ function ThreadShellContent({
       activeViewportTurnByChatIdRef.current.set(chatId, submitted.turnId);
       setSubmittedViewportTurn({ chatId, turnId: submitted.turnId });
     }
-    if (pending.draft && activeDraftStore.get(pending.draftKey) === pending.draft) {
-      activeDraftStore.discard(pending.draftKey);
-    }
-    if (submitted?.delivery) {
-      if (pending.images?.length && "turnId" in submitted) {
-        watchAttachmentDelivery(chatId, submitted.turnId, submitted.delivery, {
-          content: pending.content,
-          images: pending.images,
-          options: pending.options,
-          outgoingDraft: pending.draft,
-        });
+    const clearWelcomeDraft = () => {
+      if (pending.draft && activeDraftStore.get(pending.draftKey) === pending.draft) {
+        activeDraftStore.discard(pending.draftKey);
       }
-      void submitted.delivery.then(() => pending.finish?.(true), () => pending.finish?.(false));
-    } else pending.finish?.(submitted !== null);
+    };
+    if (submitted && !("turnId" in submitted)) {
+      // A rejected trigger already has a toast; only restore its draft here.
+      void submitted.delivery.then((accepted) => {
+        if (accepted) {
+          clearWelcomeDraft();
+        } else if (pending.draft) {
+          const targetKey = sessionKeyByChatIdRef.current.get(chatId) ?? `websocket:${chatId}`;
+          const persistTarget = Boolean(draftStore) && !temporary;
+          const current = activeDraftStore.get(targetKey, persistTarget);
+          if (!current?.text && !current?.attachments.length && !current?.sessionMentions.length && !current?.quotedContext) {
+            activeDraftStore.set(targetKey, pending.draft, persistTarget);
+            clearWelcomeDraft();
+            if (chatIdRef.current === chatId) {
+              setQuote({ key: targetKey, value: pending.draft.quotedContext });
+              setRestoredDraft((previous) => ({
+                chatId, revision: (previous?.chatId === chatId ? previous.revision : 0) + 1,
+              }));
+            }
+          }
+        }
+        pending.finish?.(accepted);
+      });
+    } else {
+      clearWelcomeDraft();
+      if (submitted?.delivery) {
+        if (pending.images?.length) {
+          watchAttachmentDelivery(chatId, submitted.turnId, submitted.delivery, {
+            content: pending.content,
+            images: pending.images,
+            options: pending.options,
+            outgoingDraft: pending.draft,
+          });
+        }
+        void submitted.delivery.then(() => pending.finish?.(true), () => pending.finish?.(false));
+      } else pending.finish?.(submitted !== null);
+    }
     setOpeningMessage(null);
-  }, [activeDraftStore, chatId, pendingFirstTargetChatId, send, watchAttachmentDelivery]);
+  }, [activeDraftStore, chatId, draftStore, pendingFirstTargetChatId, send, temporary, watchAttachmentDelivery]);
 
   useEffect(() => {
     if (
@@ -1302,7 +1329,7 @@ function ThreadShellContent({
         });
         return true;
       }
-      return submitted.delivery ? submitted.delivery.then(() => true) : true;
+      return submitted.delivery ? Promise.resolve(submitted.delivery).then((accepted) => accepted !== false) : true;
     },
     [activeDraftStore, chatId, client, draftKey, persistDraft, send, t, watchAttachmentDelivery, withWorkspaceScope],
   );

@@ -48,7 +48,7 @@ from nanobot.webui.history import (
 from nanobot.webui.markdown_images import project_markdown_images
 from nanobot.webui.metadata import WEBUI_MESSAGE_SOURCE_METADATA_KEY, WEBUI_TURN_METADATA_KEY
 from nanobot.webui.outbound_wire import project_tool_events
-from nanobot.webui.session_identity import webui_session_key
+from nanobot.webui.session_identity import WEBUI_SESSION_STORAGE_PREFIX, webui_session_key
 from nanobot.webui.transcript_replay import (
     WEBUI_REPLAY_IDENTITY_KEY,
     compact_completed_stream_deltas,
@@ -292,6 +292,17 @@ class WebUITranscriptRecorder:
         self.sessions = sessions
         self._log = log
         self._turn_sequences: dict[tuple[str, str], int] = {}
+
+    async def initialize(self) -> None:
+        """Bind this loop's session workers before the listener admits clients.
+
+        v0.5.1 retired the one-time JSONL history import. Startup still has to
+        take the same read snapshot recovery uses, so a cancelled or failed
+        start closes the workers the listener would have kept.
+        """
+        sessions = self.sessions
+        if sessions is not None:
+            await sessions.state.recovery_candidates(WEBUI_SESSION_STORAGE_PREFIX)
 
     def client_turn_metadata(self, value: Any) -> dict[str, str]:
         return {WEBUI_TURN_METADATA_KEY: normalize_webui_turn_id(value)}
